@@ -883,7 +883,9 @@ static void pk_set_title_color(pk_id btn, pk_id color, unsigned long state) {
 }
 static pk_id pk_make_label(PKRect r, const char *text, double font, pk_id color, BOOL bold);
 static void pk_add_target(pk_id btn, const char *action) {
-    pk_id app = pk_cls("UIApplication");
+    /* target must be the shared application INSTANCE (methods are registered on the UIApplication class) */
+    pk_id app = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))((pk_id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+    if (!app) { pk_log("add_target: no sharedApplication"); return; }
     ((void(*)(pk_id, pk_sel, pk_id, pk_sel, unsigned long))(objc_msgSend))(btn, sel_registerName("addTarget:action:forControlEvents:"), app, sel_registerName(action), 64);
 }
 
@@ -1106,7 +1108,7 @@ static pk_id pk_make_label(PKRect r, const char *text, double font, pk_id color,
 }
 
 // ---- action methods ----
-static void pk_act_open(void *self, void *cmd, void *sender) { (void)self; (void)cmd; (void)sender; pk_show_panel(); }
+static void pk_act_open(void *self, void *cmd, void *sender) { (void)self; (void)cmd; (void)sender; pk_log("open tapped"); pk_show_panel(); }
 static void pk_act_close(void *self, void *cmd, void *sender) { (void)self; (void)cmd; (void)sender; pk_hide_panel(); }
 static void pk_act_copy(void *self, void *cmd, void *sender) {
     (void)self; (void)cmd; (void)sender;
@@ -1513,6 +1515,7 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
 
 
 
