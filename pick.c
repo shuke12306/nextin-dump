@@ -123,7 +123,7 @@ extern void *dlopen(const char *, int);
 
 // ---- limits ----
 #define PK_MAX_CAND 128
-#define PK_MAX_DOM 12
+#define PK_MAX_DOM 20
 #define PK_MAX_PORTS 8
 #define PK_MAX_DOH 4
 #define PK_SAMPLES 4
@@ -1329,13 +1329,15 @@ static void *pk_run_thread(void *arg) {
             pk_log(lb);
             if (g_ndom > 0 || g_ndoh > 0) pk_save_known();
         }
-        if (g_ndom == 0) {
-            /* fallback: the operator's public entry domain still publishes an A record */
-            pk_add_domain("abappls-a01.llguanglisf.com");
-            pk_public_dns("abappls-a01.llguanglisf.com", 0);
-            snprintf(lb, sizeof(lb), "dns-only fallback domain cand=%d", g_ncand);
-            pk_log(lb);
+        /* Always seed the operator's public entry domains (a01..a12); the memory-harvested
+           domain usually CNAMEs to a02 which is NXDOMAIN, while a01/a03..a06 still publish A. */
+        for (int i = 1; i <= 12; i++) {
+            char sd[64];
+            snprintf(sd, sizeof(sd), "abappls-a%02d.llguanglisf.com", i);
+            pk_add_domain(sd);
         }
+        snprintf(lb, sizeof(lb), "dns-only after seed domains=%d", g_ndom);
+        pk_log(lb);
     } else if (do_scan) {
         for (int attempt = 0; attempt < 3; attempt++) {
             g_ncand = 0; g_ndom = 0; g_ndoh = 0;
@@ -1364,7 +1366,9 @@ static void *pk_run_thread(void *arg) {
     if (do_dns) {
         {
             int done[PK_MAX_DOM]; memset(done, 0, sizeof(done));
-            for (int n = 0; n < 3; n++) {
+            int maxres = mode == PK_MODE_DNS ? 16 : 3;
+            if (maxres > g_ndom) maxres = g_ndom;
+            for (int n = 0; n < maxres; n++) {
                 int bi = -1;
                 for (int i = 0; i < g_ndom; i++) if (!done[i] && (bi < 0 || g_domhits[i] > g_domhits[bi])) bi = i;
                 if (bi < 0) break;
@@ -1515,6 +1519,9 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
+
+
 
 
 
