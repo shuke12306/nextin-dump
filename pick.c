@@ -112,8 +112,13 @@ typedef void *pk_sel;
 extern pk_id objc_getClass(const char *);
 extern pk_sel sel_registerName(const char *);
 extern void *objc_msgSend(void);
-extern void dispatch_async_f(void *queue, void *context, void (*work)(void *));
-extern void *dispatch_get_main_queue(void);
+typedef void (*pk_dispatch_async_f_t)(void *, void *, void (*)(void *));
+typedef void *(*pk_dispatch_get_main_queue_t)(void);
+extern void *dlsym(void *, const char *);
+extern void *dlopen(const char *, int);
+#define PK_RTLD_DEFAULT ((void *)-2)
+#define PK_RTLD_NOW 2
+#define PK_RTLD_GLOBAL 8
 
 // ---- limits ----
 #define PK_MAX_CAND 128
@@ -970,7 +975,21 @@ static void *pk_worker(void *arg) {
     }
     snprintf(lb, sizeof(lb), "done best=%s score=%d dur=%lds cand=%d gist=%s", best >= 0 ? g_cands[best].ip : "none", best >= 0 ? g_cands[best].score : -1, dur, g_ncand, g_gist_status);
     pk_log(lb);
-    dispatch_async_f(dispatch_get_main_queue(), 0, pk_show_alert_main);
+    {
+        pk_dispatch_async_f_t async_f = (pk_dispatch_async_f_t)dlsym(PK_RTLD_DEFAULT, "dispatch_async_f");
+        pk_dispatch_get_main_queue_t get_q = (pk_dispatch_get_main_queue_t)dlsym(PK_RTLD_DEFAULT, "dispatch_get_main_queue");
+        if (!async_f || !get_q) {
+            dlopen("/usr/lib/libdispatch.dylib", PK_RTLD_NOW | PK_RTLD_GLOBAL);
+            if (!async_f) async_f = (pk_dispatch_async_f_t)dlsym(PK_RTLD_DEFAULT, "dispatch_async_f");
+            if (!get_q) get_q = (pk_dispatch_get_main_queue_t)dlsym(PK_RTLD_DEFAULT, "dispatch_get_main_queue");
+        }
+        if (async_f && get_q) {
+            void *mq = get_q();
+            if (mq) async_f(mq, 0, pk_show_alert_main);
+        } else {
+            pk_log("alert skipped: dispatch unavailable");
+        }
+    }
     return 0;
 }
 
@@ -982,6 +1001,7 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_worker, 0) == 0) pthread_detach(tid);
 }
+
 
 
 
