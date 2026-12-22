@@ -1312,6 +1312,25 @@ static void *pk_run_thread(void *arg) {
         pk_load_known();
         snprintf(lb, sizeof(lb), "dns-only loaded known dom=%d doh=%d", g_ndom, g_ndoh);
         pk_log(lb);
+        if (g_ndom == 0) {
+            /* no remembered domains yet: quick memory pass that only harvests domain names */
+            snprintf(g_status, sizeof(g_status), "还没记录入口域名，快速扫一遍内存取域名…");
+            pk_request_refresh();
+            size_t s = pk_scan_memory();
+            scanned = s;
+            /* keep only domains/DoH, drop the IPv4 candidates found in memory */
+            g_ncand = 0;
+            snprintf(lb, sizeof(lb), "dns-only quick scan %lu MB dom=%d doh=%d", (unsigned long)(s >> 20), g_ndom, g_ndoh);
+            pk_log(lb);
+            if (g_ndom > 0 || g_ndoh > 0) pk_save_known();
+        }
+        if (g_ndom == 0) {
+            /* fallback: the operator's public entry domain still publishes an A record */
+            pk_add_domain("abappls-a01.llguanglisf.com");
+            pk_public_dns("abappls-a01.llguanglisf.com", 0);
+            snprintf(lb, sizeof(lb), "dns-only fallback domain cand=%d", g_ncand);
+            pk_log(lb);
+        }
     } else if (do_scan) {
         for (int attempt = 0; attempt < 3; attempt++) {
             g_ncand = 0; g_ndom = 0; g_ndoh = 0;
@@ -1491,6 +1510,7 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
 
 
 
