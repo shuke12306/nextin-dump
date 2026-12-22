@@ -112,6 +112,7 @@ typedef void *pk_sel;
 extern pk_id objc_getClass(const char *);
 extern pk_sel sel_registerName(const char *);
 extern void *objc_msgSend(void);
+extern signed char class_addMethod(void *, void *, void *, const char *);
 typedef void (*pk_dispatch_async_f_t)(void *, void *, void (*)(void *));
 typedef void *(*pk_dispatch_get_main_queue_t)(void);
 extern void *dlsym(void *, const char *);
@@ -812,25 +813,67 @@ static int pk_gist_update(const char *newip) {
 static void pk_show_alert_main(void *ctx) {
     (void)ctx;
     pk_id app = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))((pk_id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
-    if (!app) return;
-    pk_id win = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(app, sel_registerName("keyWindow"));
+    if (!app) { pk_log("alert: no app"); return; }
+    pk_id win = 0;
+    // iOS 15+: pick the active window from connected scenes
+    pk_id scenes = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(app, sel_registerName("connectedScenes"));
+    if (scenes) {
+        pk_id all = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(scenes, sel_registerName("allObjects"));
+        if (all) {
+            unsigned long cnt = ((unsigned long(*)(pk_id, pk_sel))(objc_msgSend))(all, sel_registerName("count"));
+            for (unsigned long i = 0; i < cnt && !win; i++) {
+                pk_id sc = ((pk_id(*)(pk_id, pk_sel, unsigned long))(objc_msgSend))(all, sel_registerName("objectAtIndex:"), i);
+                if (!sc) continue;
+                pk_id scls = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(sc, sel_registerName("class"));
+                pk_id wcls = (pk_id)objc_getClass("UIWindowScene");
+                if (wcls && !((BOOL(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(sc, sel_registerName("isKindOfClass:"), wcls)) { (void)scls; continue; }
+                pk_id wins = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(sc, sel_registerName("windows"));
+                if (!wins) continue;
+                unsigned long wc = ((unsigned long(*)(pk_id, pk_sel))(objc_msgSend))(wins, sel_registerName("count"));
+                for (unsigned long k = 0; k < wc; k++) {
+                    pk_id w = ((pk_id(*)(pk_id, pk_sel, unsigned long))(objc_msgSend))(wins, sel_registerName("objectAtIndex:"), k);
+                    if (w && ((BOOL(*)(pk_id, pk_sel))(objc_msgSend))(w, sel_registerName("isKeyWindow"))) { win = w; break; }
+                }
+                if (!win && wc > 0) win = ((pk_id(*)(pk_id, pk_sel, unsigned long))(objc_msgSend))(wins, sel_registerName("objectAtIndex:"), 0);
+            }
+        }
+    }
+    if (!win) win = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(app, sel_registerName("keyWindow"));
     if (!win) {
         pk_id wins = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(app, sel_registerName("windows"));
         if (wins) win = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(wins, sel_registerName("lastObject"));
     }
-    if (!win) return;
+    if (!win) { pk_log("alert: no window"); return; }
     pk_id root = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(win, sel_registerName("rootViewController"));
-    if (!root) return;
+    if (!root) { pk_log("alert: no root vc"); return; }
     for (int i = 0; i < 4; i++) {
         pk_id p = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(root, sel_registerName("presentedViewController"));
         if (!p) break;
         root = p;
     }
     pk_id alert = ((pk_id(*)(pk_id, pk_sel, pk_id, pk_id, long))(objc_msgSend))((pk_id)objc_getClass("UIAlertController"), sel_registerName("alertControllerWithTitle:message:preferredStyle:"), pk_nsstr("Nextin 入口优选"), pk_nsstr(g_msg), 1);
-    if (!alert) return;
+    if (!alert) { pk_log("alert: no UIAlertController"); return; }
     pk_id ok = ((pk_id(*)(pk_id, pk_sel, pk_id, long, pk_id))(objc_msgSend))((pk_id)objc_getClass("UIAlertAction"), sel_registerName("actionWithTitle:style:handler:"), pk_nsstr("好"), 0, 0);
     if (ok) ((void(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(alert, sel_registerName("addAction:"), ok);
     ((void(*)(pk_id, pk_sel, pk_id, BOOL, pk_id))(objc_msgSend))(root, sel_registerName("presentViewController:animated:completion:"), alert, 1, 0);
+    pk_log("alert presented");
+}
+
+// ---- alert trampoline for performSelectorOnMainThread ----
+static void pk_show_alert_imp(void *self, void *cmd, void *arg) {
+    (void)self; (void)cmd; (void)arg;
+    pk_show_alert_main(0);
+}
+
+static void pk_request_alert(void) {
+    void *cls = (void *)objc_getClass("UIApplication");
+    if (!cls) { pk_log("alert skipped: no UIApplication"); return; }
+    void *sel = (void *)sel_registerName("pkShowAlert:");
+    class_addMethod(cls, sel, (void *)pk_show_alert_imp, "v@:@");
+    void *app = ((void *(*)(void *, void *))(objc_msgSend))(cls, (void *)sel_registerName("sharedApplication"));
+    if (!app) { pk_log("alert skipped: no sharedApplication"); return; }
+    ((void (*)(void *, void *, void *, void *, signed char))(objc_msgSend))(app, (void *)sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"), sel, 0, 0);
+    pk_log("alert requested");
 }
 
 // ---- config / worker ----
@@ -975,21 +1018,7 @@ static void *pk_worker(void *arg) {
     }
     snprintf(lb, sizeof(lb), "done best=%s score=%d dur=%lds cand=%d gist=%s", best >= 0 ? g_cands[best].ip : "none", best >= 0 ? g_cands[best].score : -1, dur, g_ncand, g_gist_status);
     pk_log(lb);
-    {
-        pk_dispatch_async_f_t async_f = (pk_dispatch_async_f_t)dlsym(PK_RTLD_DEFAULT, "dispatch_async_f");
-        pk_dispatch_get_main_queue_t get_q = (pk_dispatch_get_main_queue_t)dlsym(PK_RTLD_DEFAULT, "dispatch_get_main_queue");
-        if (!async_f || !get_q) {
-            dlopen("/usr/lib/libdispatch.dylib", PK_RTLD_NOW | PK_RTLD_GLOBAL);
-            if (!async_f) async_f = (pk_dispatch_async_f_t)dlsym(PK_RTLD_DEFAULT, "dispatch_async_f");
-            if (!get_q) get_q = (pk_dispatch_get_main_queue_t)dlsym(PK_RTLD_DEFAULT, "dispatch_get_main_queue");
-        }
-        if (async_f && get_q) {
-            void *mq = get_q();
-            if (mq) async_f(mq, 0, pk_show_alert_main);
-        } else {
-            pk_log("alert skipped: dispatch unavailable");
-        }
-    }
+    pk_request_alert();
     return 0;
 }
 
@@ -1001,6 +1030,8 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_worker, 0) == 0) pthread_detach(tid);
 }
+
+
 
 
 
