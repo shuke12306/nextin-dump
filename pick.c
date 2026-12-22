@@ -901,10 +901,12 @@ static pk_id pk_get_app(void) { return pk_send0(pk_cls("UIApplication"), "shared
 static void pk_perform_main(const char *selname) {
     pk_id app = pk_get_app();
     if (!app) return;
-    ((void(*)(pk_id, pk_sel, pk_sel, pk_id, BOOL))(objc_msgSend))(app, sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"), sel_registerName(selname), 0, 0);
+    pk_sel s = sel_registerName(selname);
+    BOOL responds = ((BOOL(*)(pk_id, pk_sel, pk_sel))(objc_msgSend))(app, sel_registerName("respondsToSelector:"), s);
+    if (!responds) { pk_log("perform: selector not registered"); return; }
+    ((void(*)(pk_id, pk_sel, pk_sel, pk_id, BOOL))(objc_msgSend))(app, sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"), s, 0, 0);
 }
-static void pk_request_refresh(void) { pk_perform_main("pkRefresh:"); }
-static void pk_request_bootstrap(void) { pk_perform_main("pkBootstrap:"); }
+static void pk_request_refresh(void) { pk_perform_main("pkActRefresh:"); }
 
 // ---- main-thread UI work ----
 static void pk_refresh_main_direct(void) {
@@ -1330,7 +1332,7 @@ static void *pk_init_thread(void *arg) {
     if (pk_read_file(path, buf, sizeof(buf)) > 0) pk_json_str(buf, "best_ip", g_best_ip, sizeof(g_best_ip));
     pk_register_actions();
     for (int i = 0; i < 12; i++) {
-        pk_perform_main("pkBootstrap:");
+        pk_perform_main("pkActBootstrap:");
         sleep(1);
         if (g_win) break;
     }
@@ -1350,5 +1352,7 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
+
 
 
