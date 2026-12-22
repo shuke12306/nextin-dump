@@ -809,74 +809,338 @@ static int pk_gist_update(const char *newip) {
     return 1;
 }
 
-// ---- alert (main thread) ----
-static void pk_show_alert_main(void *ctx) {
-    (void)ctx;
-    pk_id app = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))((pk_id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
-    if (!app) { pk_log("alert: no app"); return; }
-    pk_id win = 0;
-    // iOS 15+: pick the active window from connected scenes
-    pk_id scenes = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(app, sel_registerName("connectedScenes"));
-    if (scenes) {
-        pk_id all = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(scenes, sel_registerName("allObjects"));
-        if (all) {
-            unsigned long cnt = ((unsigned long(*)(pk_id, pk_sel))(objc_msgSend))(all, sel_registerName("count"));
-            for (unsigned long i = 0; i < cnt && !win; i++) {
-                pk_id sc = ((pk_id(*)(pk_id, pk_sel, unsigned long))(objc_msgSend))(all, sel_registerName("objectAtIndex:"), i);
-                if (!sc) continue;
-                pk_id scls = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(sc, sel_registerName("class"));
-                pk_id wcls = (pk_id)objc_getClass("UIWindowScene");
-                if (wcls && !((BOOL(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(sc, sel_registerName("isKindOfClass:"), wcls)) { (void)scls; continue; }
-                pk_id wins = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(sc, sel_registerName("windows"));
-                if (!wins) continue;
-                unsigned long wc = ((unsigned long(*)(pk_id, pk_sel))(objc_msgSend))(wins, sel_registerName("count"));
-                for (unsigned long k = 0; k < wc; k++) {
-                    pk_id w = ((pk_id(*)(pk_id, pk_sel, unsigned long))(objc_msgSend))(wins, sel_registerName("objectAtIndex:"), k);
-                    if (w && ((BOOL(*)(pk_id, pk_sel))(objc_msgSend))(w, sel_registerName("isKeyWindow"))) { win = w; break; }
-                }
-                if (!win && wc > 0) win = ((pk_id(*)(pk_id, pk_sel, unsigned long))(objc_msgSend))(wins, sel_registerName("objectAtIndex:"), 0);
-            }
-        }
-    }
-    if (!win) win = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(app, sel_registerName("keyWindow"));
-    if (!win) {
-        pk_id wins = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(app, sel_registerName("windows"));
-        if (wins) win = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(wins, sel_registerName("lastObject"));
-    }
-    if (!win) { pk_log("alert: no window"); return; }
-    pk_id root = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(win, sel_registerName("rootViewController"));
-    if (!root) { pk_log("alert: no root vc"); return; }
-    for (int i = 0; i < 4; i++) {
-        pk_id p = ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(root, sel_registerName("presentedViewController"));
-        if (!p) break;
-        root = p;
-    }
-    pk_id alert = ((pk_id(*)(pk_id, pk_sel, pk_id, pk_id, long))(objc_msgSend))((pk_id)objc_getClass("UIAlertController"), sel_registerName("alertControllerWithTitle:message:preferredStyle:"), pk_nsstr("Nextin 入口优选"), pk_nsstr(g_msg), 1);
-    if (!alert) { pk_log("alert: no UIAlertController"); return; }
-    pk_id ok = ((pk_id(*)(pk_id, pk_sel, pk_id, long, pk_id))(objc_msgSend))((pk_id)objc_getClass("UIAlertAction"), sel_registerName("actionWithTitle:style:handler:"), pk_nsstr("好"), 0, 0);
-    if (ok) ((void(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(alert, sel_registerName("addAction:"), ok);
-    ((void(*)(pk_id, pk_sel, pk_id, BOOL, pk_id))(objc_msgSend))(root, sel_registerName("presentViewController:animated:completion:"), alert, 1, 0);
-    pk_log("alert presented");
+// ============================================================
+//  Interactive UI: floating button + panel (pure ObjC runtime calls)
+// ============================================================
+
+typedef struct { double x, y, w, h; } PKRect;
+typedef void (*PKImp)(void);
+
+static char g_status[256] = "就绪";
+static char g_detail[6000];
+static char g_best_ip[24];
+static long g_last_dur = 0;
+static volatile int g_running = 0;
+static int g_gist_busy = 0;
+
+static pk_id g_win = 0, g_root = 0, g_root_view = 0;
+static pk_id g_fab = 0, g_panel = 0, g_dim = 0;
+static pk_id g_lbl_status = 0, g_tv = 0;
+static double g_fab_x = 0, g_fab_y = 0;
+static const double kFabSize = 56.0;
+static double g_panel_w = 0, g_panel_h = 0;
+
+static pk_id pk_cls(const char *name) { return (pk_id)objc_getClass(name); }
+
+static pk_id pk_send0(pk_id o, const char *s) {
+    return ((pk_id(*)(pk_id, pk_sel))(objc_msgSend))(o, sel_registerName(s));
+}
+static pk_id pk_send1(pk_id o, const char *s, pk_id a) {
+    return ((pk_id(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(o, sel_registerName(s), a);
+}
+static pk_id pk_send1d(pk_id o, const char *s, double d) {
+    return ((pk_id(*)(pk_id, pk_sel, double))(objc_msgSend))(o, sel_registerName(s), d);
+}
+static pk_id pk_color_rgba(double r, double g, double b, double a) {
+    return ((pk_id(*)(pk_id, pk_sel, double, double, double, double))(objc_msgSend))(pk_cls("UIColor"), sel_registerName("colorWithRed:green:blue:alpha:"), r, g, b, a);
+}
+static pk_id pk_color_wa(double w, double a) {
+    return ((pk_id(*)(pk_id, pk_sel, double, double))(objc_msgSend))(pk_cls("UIColor"), sel_registerName("colorWithWhite:alpha:"), w, a);
+}
+static void pk_call0(pk_id o, const char *s) {
+    ((void(*)(pk_id, pk_sel))(objc_msgSend))(o, sel_registerName(s));
+}
+static void pk_call1(pk_id o, const char *s, pk_id a) {
+    ((void(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(o, sel_registerName(s), a);
+}
+static void pk_call1b(pk_id o, const char *s, BOOL b) {
+    ((void(*)(pk_id, pk_sel, BOOL))(objc_msgSend))(o, sel_registerName(s), b);
+}
+static void pk_call1d(pk_id o, const char *s, double d) {
+    ((void(*)(pk_id, pk_sel, double))(objc_msgSend))(o, sel_registerName(s), d);
+}
+static void pk_call_rect(pk_id o, const char *s, PKRect r) {
+    ((void(*)(pk_id, pk_sel, PKRect))(objc_msgSend))(o, sel_registerName(s), r);
+}
+static void pk_set_title(pk_id btn, const char *title, unsigned long state) {
+    ((void(*)(pk_id, pk_sel, pk_id, unsigned long))(objc_msgSend))(btn, sel_registerName("setTitle:forState:"), pk_nsstr(title), state);
+}
+static void pk_set_title_color(pk_id btn, pk_id color, unsigned long state) {
+    ((void(*)(pk_id, pk_sel, pk_id, unsigned long))(objc_msgSend))(btn, sel_registerName("setTitleColor:forState:"), color, state);
 }
 
-// ---- alert trampoline for performSelectorOnMainThread ----
-static void pk_show_alert_imp(void *self, void *cmd, void *arg) {
-    (void)self; (void)cmd; (void)arg;
-    pk_show_alert_main(0);
+static PKRect pk_screen_rect(void) {
+    pk_id scr = pk_send0(pk_cls("UIScreen"), "mainScreen");
+    return ((PKRect(*)(pk_id, pk_sel))(objc_msgSend))(scr, sel_registerName("bounds"));
 }
 
-static void pk_request_alert(void) {
-    void *cls = (void *)objc_getClass("UIApplication");
-    if (!cls) { pk_log("alert skipped: no UIApplication"); return; }
-    void *sel = (void *)sel_registerName("pkShowAlert:");
-    class_addMethod(cls, sel, (void *)pk_show_alert_imp, "v@:@");
-    void *app = ((void *(*)(void *, void *))(objc_msgSend))(cls, (void *)sel_registerName("sharedApplication"));
-    if (!app) { pk_log("alert skipped: no sharedApplication"); return; }
-    ((void (*)(void *, void *, void *, void *, signed char))(objc_msgSend))(app, (void *)sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"), sel, 0, 0);
-    pk_log("alert requested");
+static pk_id pk_alloc_init_rect(const char *cls, PKRect r) {
+    pk_id o = pk_send0(pk_cls(cls), "alloc");
+    return ((pk_id(*)(pk_id, pk_sel, PKRect))(objc_msgSend))(o, sel_registerName("initWithFrame:"), r);
 }
 
-// ---- config / worker ----
+static pk_id pk_active_scene(void) {
+    pk_id app = pk_send0(pk_cls("UIApplication"), "sharedApplication");
+    if (!app) return 0;
+    pk_id scenes = pk_send0(app, "connectedScenes");
+    if (!scenes) return 0;
+    pk_id all = pk_send0(scenes, "allObjects");
+    if (!all) return 0;
+    unsigned long cnt = ((unsigned long(*)(pk_id, pk_sel))(objc_msgSend))(all, sel_registerName("count"));
+    for (unsigned long i = 0; i < cnt; i++) {
+        pk_id sc = ((pk_id(*)(pk_id, pk_sel, unsigned long))(objc_msgSend))(all, sel_registerName("objectAtIndex:"), i);
+        if (!sc) continue;
+        pk_id wcls = pk_cls("UIWindowScene");
+        if (wcls && ((BOOL(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(sc, sel_registerName("isKindOfClass:"), wcls)) return sc;
+    }
+    return 0;
+}
+
+static pk_id pk_get_app(void) { return pk_send0(pk_cls("UIApplication"), "sharedApplication"); }
+
+static void pk_perform_main(const char *selname) {
+    pk_id app = pk_get_app();
+    if (!app) return;
+    ((void(*)(pk_id, pk_sel, pk_sel, pk_id, BOOL))(objc_msgSend))(app, sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"), sel_registerName(selname), 0, 0);
+}
+static void pk_request_refresh(void) { pk_perform_main("pkRefresh:"); }
+static void pk_request_bootstrap(void) { pk_perform_main("pkBootstrap:"); }
+
+// ---- main-thread UI work ----
+static void pk_refresh_main_direct(void) {
+    if (!g_lbl_status || !g_tv) return;
+    pk_call1(g_lbl_status, "setText:", pk_nsstr(g_status));
+    const char *body = g_detail[0] ? g_detail : "还没有测速结果。\n点「重新测速」开始扫描当前入口。";
+    pk_call1(g_tv, "setText:", pk_nsstr(body));
+}
+
+static pk_id pk_make_button(PKRect r, const char *title, pk_id bg, pk_id fg, const char *action) {
+    pk_id app = pk_get_app();
+    pk_id b = ((pk_id(*)(pk_id, pk_sel, long))(objc_msgSend))(pk_cls("UIButton"), sel_registerName("buttonWithType:"), 1);
+    if (!b) return 0;
+    pk_call_rect(b, "setFrame:", r);
+    pk_set_title(b, title, 0);
+    pk_set_title_color(b, fg, 0);
+    pk_call1(b, "setBackgroundColor:", bg);
+    pk_id layer = pk_send0(b, "layer");
+    if (layer) { pk_call1d(layer, "setCornerRadius:", 10.0); pk_call1b(layer, "setMasksToBounds:", 1); }
+    pk_id lbl = pk_send0(b, "titleLabel");
+    if (lbl) pk_call1(lbl, "setFont:", pk_send1d(pk_cls("UIFont"), "boldSystemFontOfSize:", 15.0));
+    if (app) {
+        ((void(*)(pk_id, pk_sel, pk_id, pk_sel, unsigned long))(objc_msgSend))(b, sel_registerName("addTarget:action:forControlEvents:"), app, sel_registerName(action), 64);
+    }
+    return b;
+}
+
+static void pk_show_panel(void) {
+    if (!g_win || !g_panel || !g_root_view) return;
+    PKRect scr = pk_screen_rect();
+    pk_call_rect(g_win, "setFrame:", scr);
+    pk_call_rect(g_root_view, "setFrame:", scr);
+    pk_call_rect(g_dim, "setFrame:", scr);
+    PKRect pr = { (scr.w - g_panel_w) / 2.0, (scr.h - g_panel_h) / 2.0, g_panel_w, g_panel_h };
+    pk_call_rect(g_panel, "setFrame:", pr);
+    pk_call1b(g_fab, "setHidden:", 1);
+    pk_call1b(g_dim, "setHidden:", 0);
+    pk_call1b(g_panel, "setHidden:", 0);
+    pk_refresh_main_direct();
+}
+
+static void pk_hide_panel(void) {
+    if (!g_win || !g_panel || !g_root_view) return;
+    pk_call1b(g_panel, "setHidden:", 1);
+    pk_call1b(g_dim, "setHidden:", 1);
+    PKRect small = { 0, 0, kFabSize, kFabSize };
+    pk_call_rect(g_root_view, "setFrame:", small);
+    PKRect wr = { g_fab_x, g_fab_y, kFabSize, kFabSize };
+    pk_call_rect(g_win, "setFrame:", wr);
+    pk_call1b(g_fab, "setHidden:", 0);
+}
+
+static pk_id pk_make_label(PKRect r, const char *text, double font, pk_id color, BOOL bold) {
+    pk_id l = pk_alloc_init_rect("UILabel", r);
+    if (!l) return 0;
+    pk_call1(l, "setText:", pk_nsstr(text));
+    pk_call1(l, "setFont:", pk_send1d(pk_cls("UIFont"), bold ? "boldSystemFontOfSize:" : "systemFontOfSize:", font));
+    pk_call1(l, "setTextColor:", color);
+    pk_call1(l, "setBackgroundColor:", pk_send0(pk_cls("UIColor"), "clearColor"));
+    return l;
+}
+
+static void pk_bootstrap_main(void) {
+    if (g_win) { pk_refresh_main_direct(); return; }
+    PKRect scr = pk_screen_rect();
+    if (scr.w < 200.0 || scr.h < 300.0) return;
+    pk_id clear = pk_send0(pk_cls("UIColor"), "clearColor");
+    pk_id white = pk_send0(pk_cls("UIColor"), "whiteColor");
+    pk_id black = pk_send0(pk_cls("UIColor"), "blackColor");
+    pk_id blue = pk_color_rgba(0.0, 0.478, 1.0, 1.0);
+    pk_id light = pk_color_wa(0.92, 1.0);
+    pk_id dim = pk_color_rgba(0.0, 0.0, 0.0, 0.38);
+    pk_id darkgray = pk_color_wa(0.22, 1.0);
+
+    g_fab_x = scr.w - kFabSize - 8.0;
+    g_fab_y = scr.h * 0.56;
+    if (g_fab_y < 80.0) g_fab_y = 80.0;
+    if (g_fab_y + kFabSize > scr.h - 40.0) g_fab_y = scr.h - 40.0 - kFabSize;
+
+    g_root = pk_send0(pk_send0(pk_cls("UIViewController"), "alloc"), "init");
+    if (!g_root) return;
+    g_root_view = pk_send0(g_root, "view");
+    if (!g_root_view) return;
+    pk_call1(g_root_view, "setBackgroundColor:", clear);
+
+    PKRect small = { 0, 0, kFabSize, kFabSize };
+    pk_call_rect(g_root_view, "setFrame:", small);
+
+    PKRect wr = { g_fab_x, g_fab_y, kFabSize, kFabSize };
+    g_win = pk_alloc_init_rect("UIWindow", wr);
+    if (!g_win) return;
+    pk_call1(g_win, "setRootViewController:", g_root);
+    pk_id scene = pk_active_scene();
+    if (scene) pk_call1(g_win, "setWindowScene:", scene);
+    pk_call1d(g_win, "setWindowLevel:", 2001.0);
+    pk_call1(g_win, "setBackgroundColor:", clear);
+
+    // dim behind panel
+    g_dim = pk_alloc_init_rect("UIView", scr);
+    pk_call1(g_dim, "setBackgroundColor:", dim);
+    pk_call1b(g_dim, "setHidden:", 1);
+    pk_call1(g_root_view, "addSubview:", g_dim);
+
+    // panel sizing
+    double W = scr.w, H = scr.h;
+    double pw = W - 28.0; if (pw > 430.0) pw = 430.0;
+    double ph = H - 130.0; if (ph > 640.0) ph = 640.0; if (ph < 430.0) ph = 430.0;
+    g_panel_w = pw; g_panel_h = ph;
+    double pad = 16.0;
+    PKRect pr = { (W - pw) / 2.0, (H - ph) / 2.0, pw, ph };
+    g_panel = pk_alloc_init_rect("UIView", pr);
+    pk_call1(g_panel, "setBackgroundColor:", white);
+    pk_id layer = pk_send0(g_panel, "layer");
+    if (layer) { pk_call1d(layer, "setCornerRadius:", 18.0); pk_call1b(layer, "setMasksToBounds:", 1); }
+    pk_call1b(g_panel, "setHidden:", 1);
+
+    double innerW = pw - 2.0 * pad;
+    PKRect tr = { pad, 14.0, innerW, 24.0 };
+    pk_id title = pk_make_label(tr, "Nextin 入口优选", 18.0, black, 1);
+    if (title) pk_call1(g_panel, "addSubview:", title);
+
+    PKRect sr = { pad, 41.0, innerW, 18.0 };
+    g_lbl_status = pk_make_label(sr, g_status, 12.0, pk_color_wa(0.45, 1.0), 0);
+    if (g_lbl_status) pk_call1(g_panel, "addSubview:", g_lbl_status);
+
+    double rowH = 40.0, gap = 10.0;
+    double row2Y = ph - 16.0 - rowH;
+    double row1Y = row2Y - 8.0 - rowH;
+    double noteY = row1Y - 24.0;
+    double tvY = 66.0;
+    double tvH = noteY - 6.0 - tvY;
+    PKRect tvr = { pad, tvY, innerW, tvH };
+    g_tv = pk_alloc_init_rect("UITextView", tvr);
+    if (g_tv) {
+        pk_call1b(g_tv, "setEditable:", 0);
+        pk_call1b(g_tv, "setScrollEnabled:", 1);
+        pk_call1(g_tv, "setFont:", pk_send1d(pk_cls("UIFont"), "systemFontOfSize:", 13.0));
+        pk_call1(g_tv, "setTextColor:", darkgray);
+        pk_call1(g_tv, "setBackgroundColor:", pk_color_wa(0.96, 1.0));
+        pk_id tlayer = pk_send0(g_tv, "layer");
+        if (tlayer) { pk_call1d(tlayer, "setCornerRadius:", 10.0); pk_call1b(tlayer, "setMasksToBounds:", 1); }
+        pk_call1(g_panel, "addSubview:", g_tv);
+    }
+
+    PKRect nr = { pad, noteY, innerW, 16.0 };
+    pk_id note = pk_make_label(nr, "总延迟＝三端口延迟之和；用时＝扫描+解析+测速耗时", 10.0, pk_color_wa(0.5, 1.0), 0);
+    if (note) pk_call1(g_panel, "addSubview:", note);
+
+    double bw = (innerW - gap) / 2.0;
+    pk_id bRun = pk_make_button((PKRect){ pad, row1Y, bw, rowH }, "重新测速", blue, white, "pkActRun:");
+    pk_id bGist = pk_make_button((PKRect){ pad + bw + gap, row1Y, bw, rowH }, "写入 Gist", light, black, "pkActGist:");
+    pk_id bCopy = pk_make_button((PKRect){ pad, row2Y, bw, rowH }, "复制最优 IP", light, black, "pkActCopy:");
+    pk_id bClose = pk_make_button((PKRect){ pad + bw + gap, row2Y, bw, rowH }, "关闭", light, black, "pkActClose:");
+    if (bRun) pk_call1(g_panel, "addSubview:", bRun);
+    if (bGist) pk_call1(g_panel, "addSubview:", bGist);
+    if (bCopy) pk_call1(g_panel, "addSubview:", bCopy);
+    if (bClose) pk_call1(g_panel, "addSubview:", bClose);
+    pk_call1(g_root_view, "addSubview:", g_panel);
+
+    // floating button
+    g_fab = pk_make_button(small, "优选", blue, white, "pkActOpen:");
+    if (g_fab) {
+        pk_id lbl = pk_send0(g_fab, "titleLabel");
+        if (lbl) pk_call1(lbl, "setFont:", pk_send1d(pk_cls("UIFont"), "boldSystemFontOfSize:", 14.0));
+        pk_id flayer = pk_send0(g_fab, "layer");
+        if (flayer) { pk_call1d(flayer, "setCornerRadius:", kFabSize / 2.0); pk_call1b(flayer, "setMasksToBounds:", 1); }
+        pk_call1(g_root_view, "addSubview:", g_fab);
+    }
+
+    pk_call1b(g_win, "setHidden:", 0);
+    pk_refresh_main_direct();
+    pk_log("ui bootstrap done");
+}
+
+// ---- action methods ----
+static void pk_act_open(void *self, void *cmd, void *sender) { (void)self; (void)cmd; (void)sender; pk_show_panel(); }
+static void pk_act_close(void *self, void *cmd, void *sender) { (void)self; (void)cmd; (void)sender; pk_hide_panel(); }
+static void pk_act_copy(void *self, void *cmd, void *sender) {
+    (void)self; (void)cmd; (void)sender;
+    if (!g_best_ip[0]) { snprintf(g_status, sizeof(g_status), "还没有最优 IP，请先测速"); pk_refresh_main_direct(); return; }
+    pk_id pb = pk_send0(pk_cls("UIPasteboard"), "generalPasteboard");
+    if (pb) pk_call1(pb, "setString:", pk_nsstr(g_best_ip));
+    snprintf(g_status, sizeof(g_status), "已复制到剪贴板：%s", g_best_ip);
+    pk_refresh_main_direct();
+}
+static void pk_act_refresh(void *self, void *cmd, void *arg) { (void)self; (void)cmd; (void)arg; pk_refresh_main_direct(); }
+static void pk_act_bootstrap(void *self, void *cmd, void *arg) { (void)self; (void)cmd; (void)arg; pk_bootstrap_main(); }
+
+static void *pk_run_thread(void *arg);
+static int pk_start_run(int delay_s);
+
+static void pk_act_run(void *self, void *cmd, void *sender) {
+    (void)self; (void)cmd; (void)sender;
+    if (g_running) { snprintf(g_status, sizeof(g_status), "正在测速，请稍候…"); pk_refresh_main_direct(); return; }
+    g_detail[0] = 0;
+    snprintf(g_status, sizeof(g_status), "正在扫描并测速…");
+    pk_refresh_main_direct();
+    if (!pk_start_run(0)) { snprintf(g_status, sizeof(g_status), "启动失败"); pk_refresh_main_direct(); }
+}
+
+static void *pk_gist_thread(void *arg) {
+    (void)arg;
+    int ok = pk_gist_update(g_best_ip);
+    if (ok) snprintf(g_status, sizeof(g_status), "%s：%s", g_gist_status, g_best_ip);
+    else snprintf(g_status, sizeof(g_status), "%s", g_gist_status);
+    g_gist_busy = 0;
+    pk_request_refresh();
+    return 0;
+}
+
+static void pk_act_gist(void *self, void *cmd, void *sender) {
+    (void)self; (void)cmd; (void)sender;
+    if (g_gist_busy) return;
+    if (g_running) { snprintf(g_status, sizeof(g_status), "正在测速，完成后再写入"); pk_refresh_main_direct(); return; }
+    if (!g_best_ip[0]) { snprintf(g_status, sizeof(g_status), "还没有最优 IP，请先测速"); pk_refresh_main_direct(); return; }
+    g_gist_busy = 1;
+    snprintf(g_status, sizeof(g_status), "正在写入 Gist…");
+    pk_refresh_main_direct();
+    unsigned long tid = 0;
+    if (pthread_create(&tid, 0, pk_gist_thread, 0) == 0) pthread_detach(tid);
+    else { g_gist_busy = 0; snprintf(g_status, sizeof(g_status), "线程创建失败"); pk_refresh_main_direct(); }
+}
+
+static void pk_register_actions(void) {
+    pk_id cls = pk_cls("UIApplication");
+    if (!cls) return;
+    class_addMethod(cls, sel_registerName("pkActOpen:"), (void *)pk_act_open, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActClose:"), (void *)pk_act_close, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActCopy:"), (void *)pk_act_copy, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActRun:"), (void *)pk_act_run, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActGist:"), (void *)pk_act_gist, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActRefresh:"), (void *)pk_act_refresh, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActBootstrap:"), (void *)pk_act_bootstrap, "v@:@");
+}
+
+// ---- config ----
 static void pk_read_config(void) {
     char path[900];
     static char buf[8192];
@@ -897,18 +1161,28 @@ static void pk_read_config(void) {
     pk_parse_ports(buf);
 }
 
-static void *pk_worker(void *arg) {
-    (void)arg;
-    sleep(8);
+// ---- the actual scan + measure run (background thread) ----
+static int pk_start_run(int delay_s) {
+    if (g_running) return 0;
+    g_running = 1;
+    unsigned long tid = 0;
+    if (pthread_create(&tid, 0, pk_run_thread, (void *)(long)delay_s) != 0) { g_running = 0; return 0; }
+    pthread_detach(tid);
+    return 1;
+}
+
+static void *pk_run_thread(void *arg) {
+    int delay = (int)(long)arg;
+    if (delay > 0) sleep((unsigned int)delay);
     pk_read_config();
-    char lb[600];
+    char lb[700];
     int force = 0;
     char once[900];
     snprintf(once, sizeof(once), "%s/Documents/nextin-pick.once", g_home);
     if (access(once, 0) == 0) { force = 1; unlink(once); }
-    if (!force && !g_auto) return 0;
+    if (!force && !g_auto) { g_running = 0; pk_request_refresh(); return 0; }
 
-    static char res[3000];
+    static char res[4000];
     long prev_ts = 0; char prev_ip[24]; prev_ip[0] = 0;
     char rpath[900];
     snprintf(rpath, sizeof(rpath), "%s/Documents/nextin-pick-result.json", g_home);
@@ -920,18 +1194,31 @@ static void *pk_worker(void *arg) {
     if (!force && g_interval_min > 0 && prev_ts > 0 && now >= prev_ts && now - prev_ts < (long)g_interval_min * 60) {
         snprintf(lb, sizeof(lb), "skip: last run %ld s ago", now - prev_ts);
         pk_log(lb);
+        g_running = 0;
         return 0;
     }
 
-    long t0 = now;
+    snprintf(g_status, sizeof(g_status), "正在扫描并测速…");
+    pk_request_refresh();
+    long t0 = time(0);
     snprintf(lb, sizeof(lb), "start scan force=%d interval_min=%d", force, g_interval_min);
     pk_log(lb);
 
-    g_ncand = 0; g_ndom = 0; g_ndoh = 0;
-    if (prev_ip[0]) { int idx = pk_add_cand(prev_ip); if (idx >= 0) g_cands[idx].from_mem = -1; }
-    size_t scanned = pk_scan_memory();
-    snprintf(lb, sizeof(lb), "scanned %lu MB cand=%d dom=%d doh=%d", (unsigned long)(scanned >> 20), g_ncand, g_ndom, g_ndoh);
-    pk_log(lb);
+    size_t scanned = 0;
+    int real_count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        g_ncand = 0; g_ndom = 0; g_ndoh = 0;
+        memset(g_domhits, 0, sizeof(g_domhits));
+        if (prev_ip[0]) { int idx = pk_add_cand(prev_ip); if (idx >= 0) g_cands[idx].from_mem = -1; }
+        size_t s = pk_scan_memory();
+        if (s > scanned) scanned = s;
+        real_count = 0;
+        for (int i = 0; i < g_ncand; i++) if (g_cands[i].hits > 0 && g_cands[i].from_mem > 0) real_count++;
+        snprintf(lb, sizeof(lb), "scanned %lu MB attempt=%d cand=%d real=%d dom=%d doh=%d", (unsigned long)(s >> 20), attempt + 1, g_ncand, real_count, g_ndom, g_ndoh);
+        pk_log(lb);
+        if (real_count > 0) break;
+        if (attempt < 2) sleep(2);
+    }
 
     {
         int done[PK_MAX_DOM]; memset(done, 0, sizeof(done));
@@ -943,7 +1230,6 @@ static void *pk_worker(void *arg) {
             snprintf(lb, sizeof(lb), "resolve domain %s hits=%d", g_doms[bi], g_domhits[bi]); pk_log(lb);
             pk_public_dns(g_doms[bi], 0);
         }
-        /* remember best domain for private DoH */
         int bd = 0; for (int i = 1; i < g_ndom; i++) if (g_domhits[i] > g_domhits[bd]) bd = i;
         if (g_ndom > 0 && bd != 0) { char t[128]; snprintf(t, sizeof(t), "%s", g_doms[0]); snprintf(g_doms[0], sizeof(g_doms[0]), "%s", g_doms[bd]); snprintf(g_doms[bd], sizeof(g_doms[0]), "%s", t); }
     }
@@ -973,52 +1259,86 @@ static void *pk_worker(void *arg) {
     pk_test_candidates();
     int best = -1;
     for (int i = 0; i < g_ncand; i++) if (g_cands[i].valid && (best < 0 || g_cands[i].score < g_cands[best].score)) best = i;
-
     long dur = time(0) - t0;
-    int o = 0;
-    o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "{\"version\":1,\"ts\":%ld,\"dur_s\":%ld,\"scanned_mb\":%lu,\"best_ip\":\"%s\",\"best_score\":%d,\"ports\":[", now, dur, (unsigned long)(scanned >> 20), best >= 0 ? g_cands[best].ip : "", best >= 0 ? g_cands[best].score : -1);
+
+    // build detail text for the panel
+    int mo = 0;
+    g_detail[0] = 0;
+    if (best < 0) {
+        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "没有可用入口：%d 个候选全部失败。\n扫描 %lu MB，用时 %ld 秒。\n请检查网络后点「重新测速」。", g_ncand, (unsigned long)(scanned >> 20), dur);
+        g_best_ip[0] = 0;
+        snprintf(g_status, sizeof(g_status), "未找到可用入口（%ld 秒）", dur);
+    } else {
+        PkCand *b = &g_cands[best];
+        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "最优入口：%s\n总延迟：%d ms（三个端口之和，越小越快）\n用时：%ld 秒（本轮扫描+解析+测速）\n\n", b->ip, b->score, dur);
+        for (int p = 0; p < g_nports && mo < (int)sizeof(g_detail) - 80; p++)
+            mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "端口 %d：%d ms\n", g_ports[p], b->lat[p]);
+        int cached_only = (b->hits == 0 && b->from_mem < 0);
+        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n候选 %d 个（真实命中 %d 个，扫描 %lu MB）\n", g_ncand, real_count, (unsigned long)(scanned >> 20));
+        if (cached_only) mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "注：本次未扫到新的 IP:端口，这是上次缓存的 IP 结果。\n");
+        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n全部可用候选（总延迟从低到高）：\n");
+        int order[PK_MAX_CAND]; int nvalid = 0;
+        for (int i = 0; i < g_ncand; i++) if (g_cands[i].valid) order[nvalid++] = i;
+        for (int a = 0; a < nvalid; a++) for (int c2 = a + 1; c2 < nvalid; c2++) if (g_cands[order[c2]].score < g_cands[order[a]].score) { int t = order[a]; order[a] = order[c2]; order[c2] = t; }
+        for (int a = 0; a < nvalid && mo < (int)sizeof(g_detail) - 160; a++) {
+            PkCand *c = &g_cands[order[a]];
+            mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "%s%s  总 %d ms", (c->hits == 0 && c->from_mem < 0) ? "[缓存] " : "", c->ip, c->score);
+            for (int p = 0; p < g_nports; p++) mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, " / %d", c->lat[p]);
+            mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n");
+        }
+        snprintf(g_best_ip, sizeof(g_best_ip), "%s", b->ip);
+        if (cached_only) snprintf(g_status, sizeof(g_status), "仅复用上次缓存 IP（未扫到新候选 · %ld 秒）", dur);
+        else snprintf(g_status, sizeof(g_status), "测速完成（%d 个真实候选 · %ld 秒）", real_count, dur);
+    }
+    g_last_dur = dur;
+
+    int o = 0; g_result[0] = 0;
+    o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "{\"version\":2,\"ts\":%ld,\"dur_s\":%ld,\"scanned_mb\":%lu,\"real_candidates\":%d,\"best_ip\":\"%s\",\"best_score\":%d,\"ports\":[", now, dur, (unsigned long)(scanned >> 20), real_count, best >= 0 ? g_cands[best].ip : "", best >= 0 ? g_cands[best].score : -1);
     for (int p = 0; p < g_nports; p++) o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "%s%d", p ? "," : "", g_ports[p]);
     o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "],\"candidates\":[");
-    for (int i = 0; i < g_ncand && o < (int)sizeof(g_result) - 400; i++) {
+    for (int i = 0; i < g_ncand && o < (int)sizeof(g_result) - 500; i++) {
         PkCand *c = &g_cands[i];
         o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "%s{\"ip\":\"%s\",\"hits\":%d,\"mem\":%d,\"dns\":%d,\"ok\":%d,\"lat\":[", i ? "," : "", c->ip, c->hits, c->from_mem, c->from_dns, c->valid);
         for (int p = 0; p < g_nports; p++) o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "%s%d", p ? "," : "", c->lat[p]);
         o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "],\"score\":%d}", c->score);
     }
-    snprintf(g_result + o, sizeof(g_result) - (size_t)o, "],\"gist\":\"%s\"}\n", g_gist_status);
-
-    g_msg[0] = 0;
-    if (best < 0) {
-        snprintf(g_msg, sizeof(g_msg), "没有可用入口：%d 个候选全部失败。\n检查网络后重开 Nextin 重试。", g_ncand);
-    } else {
-        PkCand *b = &g_cands[best];
-        int mo = snprintf(g_msg, sizeof(g_msg), "最优入口：%s\n总延迟 %d ms，用时 %ld 秒\n", b->ip, b->score, dur);
-        for (int p = 0; p < g_nports && mo < (int)sizeof(g_msg) - 40; p++) {
-            mo += snprintf(g_msg + mo, sizeof(g_msg) - (size_t)mo, "端口 %d：%d ms  ", g_ports[p], b->lat[p]);
-        }
-        if (mo < (int)sizeof(g_msg) - 120) {
-            mo += snprintf(g_msg + mo, sizeof(g_msg) - (size_t)mo, "\n候选 %d 个（扫描 %lu MB）", g_ncand, (unsigned long)(scanned >> 20));
-        }
-        int ok = pk_gist_update(b->ip);
-        {
-            char gpat[80]; snprintf(gpat, sizeof(gpat), "\"gist\":\"%s\"", "skip");
-            char *gp = (char *)memmem(g_result, strlen(g_result), gpat, strlen(gpat));
-            if (gp) {
-                char gnew[120]; int gl = snprintf(gnew, sizeof(gnew), "\"gist\":\"%s\"", g_gist_status);
-                if (gl < (int)strlen(gpat)) { char *rest = gp + strlen(gpat); size_t restlen = strlen(rest) + 1; memmove(gp + gl, rest, restlen); }
-                if (gl > 0) memcpy(gp, gnew, (size_t)gl);
-            }
-        }
-        if (ok && mo < (int)sizeof(g_msg) - 60) snprintf(g_msg + mo, sizeof(g_msg) - (size_t)mo, "\n%s", g_gist_status);
-    }
+    snprintf(g_result + o, sizeof(g_result) - (size_t)o, "]}\n");
     pk_write_file("nextin-pick-result.json", g_result, (int)strlen(g_result));
+    pk_write_file("nextin-pick-detail.txt", g_detail, (int)strlen(g_detail));
     if (force && best < 0) {
         int mfd = open(once, PK_O_WRONLY | PK_O_CREAT | PK_O_TRUNC, 0600);
         if (mfd >= 0) { write(mfd, "retry", 5); close(mfd); }
     }
-    snprintf(lb, sizeof(lb), "done best=%s score=%d dur=%lds cand=%d gist=%s", best >= 0 ? g_cands[best].ip : "none", best >= 0 ? g_cands[best].score : -1, dur, g_ncand, g_gist_status);
+    snprintf(lb, sizeof(lb), "done best=%s score=%d dur=%lds cand=%d real=%d", best >= 0 ? g_cands[best].ip : "none", best >= 0 ? g_cands[best].score : -1, dur, g_ncand, real_count);
     pk_log(lb);
-    pk_request_alert();
+    g_running = 0;
+    pk_request_refresh();
+    return 0;
+}
+
+// ---- init ----
+static void *pk_init_thread(void *arg) {
+    (void)arg;
+    sleep(3);
+    pk_read_config();
+    // load last display state
+    static char buf[6000];
+    char path[900];
+    snprintf(path, sizeof(path), "%s/Documents/nextin-pick-detail.txt", g_home);
+    if (pk_read_file(path, buf, sizeof(buf)) > 0 && buf[0]) { snprintf(g_detail, sizeof(g_detail), "%s", buf); snprintf(g_status, sizeof(g_status), "上次结果（点「重新测速」刷新）"); }
+    snprintf(path, sizeof(path), "%s/Documents/nextin-pick-result.json", g_home);
+    if (pk_read_file(path, buf, sizeof(buf)) > 0) pk_json_str(buf, "best_ip", g_best_ip, sizeof(g_best_ip));
+    pk_register_actions();
+    for (int i = 0; i < 12; i++) {
+        pk_perform_main("pkBootstrap:");
+        sleep(1);
+        if (g_win) break;
+    }
+    pk_log(g_win ? "ui ready" : "ui not created");
+    sleep(4);
+    char once[900];
+    snprintf(once, sizeof(once), "%s/Documents/nextin-pick.once", g_home);
+    if (g_auto || access(once, 0) == 0) pk_start_run(0);
     return 0;
 }
 
@@ -1028,11 +1348,7 @@ static void pk_init(void) {
     if (!home || !*home) return;
     snprintf(g_home, sizeof(g_home), "%s", home);
     unsigned long tid = 0;
-    if (pthread_create(&tid, 0, pk_worker, 0) == 0) pthread_detach(tid);
+    if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
-
-
-
-
 
 
