@@ -986,10 +986,14 @@ static void pk_bootstrap_main(void) {
     if (g_fab_y < 80.0) g_fab_y = 80.0;
     if (g_fab_y + kFabSize > scr.h - 40.0) g_fab_y = scr.h - 40.0 - kFabSize;
 
-    g_root = pk_send0(pk_send0(pk_cls("UIViewController"), "alloc"), "init");
-    if (!g_root) return;
-    g_root_view = pk_send0(g_root, "view");
-    if (!g_root_view) return;
+    pk_id scene = pk_active_scene();
+    if (!scene) return; // try again on next tick
+    if (!g_root) {
+        g_root = pk_send0(pk_send0(pk_cls("UIViewController"), "alloc"), "init");
+        if (!g_root) return;
+        g_root_view = pk_send0(g_root, "view");
+        if (!g_root_view) return;
+    }
     pk_call1(g_root_view, "setBackgroundColor:", clear);
 
     PKRect small = { 0, 0, kFabSize, kFabSize };
@@ -998,9 +1002,8 @@ static void pk_bootstrap_main(void) {
     PKRect wr = { g_fab_x, g_fab_y, kFabSize, kFabSize };
     g_win = pk_alloc_init_rect("UIWindow", wr);
     if (!g_win) return;
+    pk_call1(g_win, "setWindowScene:", scene);
     pk_call1(g_win, "setRootViewController:", g_root);
-    pk_id scene = pk_active_scene();
-    if (scene) pk_call1(g_win, "setWindowScene:", scene);
     pk_call1d(g_win, "setWindowLevel:", 2001.0);
     pk_call1(g_win, "setBackgroundColor:", clear);
 
@@ -1352,6 +1355,7 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
 
 
 
