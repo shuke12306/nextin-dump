@@ -1123,6 +1123,7 @@ static void pk_act_bootstrap(void *self, void *cmd, void *arg) { (void)self; (vo
 
 static void *pk_run_thread(void *arg);
 static int pk_start_run(int delay_s, int mode, int manual);
+static void pk_read_config(void);
 
 static void pk_act_run(void *self, void *cmd, void *sender) {
     (void)self; (void)cmd; (void)sender;
@@ -1153,6 +1154,7 @@ static void *pk_gist_thread(void *arg) {
     if (ok) snprintf(g_status, sizeof(g_status), "%s：%s", g_gist_status, g_best_ip);
     else snprintf(g_status, sizeof(g_status), "%s", g_gist_status);
     g_gist_busy = 0;
+    { char glb[200]; snprintf(glb, sizeof(glb), "gist update ok=%d status=%s", ok, g_gist_status); pk_log(glb); }
     pk_request_refresh();
     return 0;
 }
@@ -1161,6 +1163,7 @@ static void pk_act_gist(void *self, void *cmd, void *sender) {
     (void)self; (void)cmd; (void)sender;
     if (g_gist_busy) return;
     if (g_running) { snprintf(g_status, sizeof(g_status), "正在测速，完成后再写入"); pk_refresh_main_direct(); return; }
+    pk_read_config();   /* pick up a token written after launch */
     if (!g_best_ip[0]) { snprintf(g_status, sizeof(g_status), "还没有最优 IP，请先测速"); pk_refresh_main_direct(); return; }
     g_gist_busy = 1;
     snprintf(g_status, sizeof(g_status), "正在写入 Gist…");
@@ -1519,6 +1522,8 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
+
 
 
 
