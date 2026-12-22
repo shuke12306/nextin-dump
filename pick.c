@@ -155,11 +155,20 @@ static int  g_nports = 3;
 static int  g_timeout_ms = 1500;
 static int  g_samples = 3;
 static int  g_interval_min = 30;
+static int  g_do_scan = 1;   /* 本轮是否扫内存 */
+static int  g_do_dns = 1;    /* 本轮是否做 DNS 解析 */
+static int  g_test_all_ports = 1;
+static int  g_progress = 0;
 static int  g_auto = 1;
 static int  g_dodoh = 1;
 
 static char g_msg[900];
 static char g_result[16000];
+static char g_status[256] = "就绪";
+static char g_detail[6000];
+static char g_best_ip[24];
+static volatile int g_running = 0;
+static void pk_request_refresh(void);
 static char g_gist_status[48] = "skip";
 
 // ---- log ----
@@ -569,6 +578,7 @@ static size_t pk_scan_memory(void) {
     const size_t chunk = 1u << 20;
     uint8_t *buf = (uint8_t *)malloc(chunk);
     if (!buf) return 0;
+    size_t next_report = (64u << 20);
     for (int guard = 0; guard < 400000; guard++) {
         vm_region_basic_info_64 info;
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
@@ -585,6 +595,12 @@ static size_t pk_scan_memory(void) {
                     scanned += (size_t)got;
                     pk_scan_ipv4(buf, (size_t)got);
                     pk_scan_text(buf, (size_t)got);
+                    g_progress = (int)(scanned >> 20);
+                    if (scanned >= next_report) {
+                        next_report = scanned + (64u << 20);
+                        snprintf(g_status, sizeof(g_status), "正在扫描内存…已扫 %lu MB，候选 %d 个", (unsigned long)(scanned >> 20), g_ncand);
+                        pk_request_refresh();
+                    }
                 }
                 p += (got > 0) ? (mach_vm_address_t)got : (mach_vm_address_t)want;
             }
@@ -672,7 +688,7 @@ static int pk_http_len(const char *method, const char *url, const char *body, un
     pk_id req = ((pk_id(*)(pk_id, pk_sel, pk_id))(objc_msgSend))((pk_id)objc_getClass("NSMutableURLRequest"), sel_registerName("requestWithURL:"), nsurl);
     if (!req) return -1;
     ((void(*)(pk_id, pk_sel, pk_id))(objc_msgSend))(req, sel_registerName("setHTTPMethod:"), pk_nsstr(method));
-    ((void(*)(pk_id, pk_sel, double))(objc_msgSend))(req, sel_registerName("setTimeoutInterval:"), 20.0);
+    ((void(*)(pk_id, pk_sel, double))(objc_msgSend))(req, sel_registerName("setTimeoutInterval:"), 6.0);
     ((void(*)(pk_id, pk_sel, pk_id, pk_id))(objc_msgSend))(req, sel_registerName("setValue:forHTTPHeaderField:"), pk_nsstr("application/vnd.github+json"), pk_nsstr("Accept"));
     ((void(*)(pk_id, pk_sel, pk_id, pk_id))(objc_msgSend))(req, sel_registerName("setValue:forHTTPHeaderField:"), pk_nsstr("NextinPick/1.0"), pk_nsstr("User-Agent"));
     if (bearer && bearer[0]) {
@@ -816,11 +832,7 @@ static int pk_gist_update(const char *newip) {
 typedef struct { double x, y, w, h; } PKRect;
 typedef void (*PKImp)(void);
 
-static char g_status[256] = "就绪";
-static char g_detail[6000];
-static char g_best_ip[24];
 static long g_last_dur = 0;
-static volatile int g_running = 0;
 static int g_gist_busy = 0;
 
 static pk_id g_win = 0, g_root = 0, g_root_view = 0;
@@ -1016,7 +1028,7 @@ static void pk_bootstrap_main(void) {
     // panel sizing
     double W = scr.w, H = scr.h;
     double pw = W - 28.0; if (pw > 430.0) pw = 430.0;
-    double ph = H - 130.0; if (ph > 640.0) ph = 640.0; if (ph < 430.0) ph = 430.0;
+    double ph = H - 110.0; if (ph > 680.0) ph = 680.0; if (ph < 500.0) ph = 500.0;
     g_panel_w = pw; g_panel_h = ph;
     double pad = 16.0;
     PKRect pr = { (W - pw) / 2.0, (H - ph) / 2.0, pw, ph };
@@ -1035,10 +1047,11 @@ static void pk_bootstrap_main(void) {
     g_lbl_status = pk_make_label(sr, g_status, 12.0, pk_color_wa(0.45, 1.0), 0);
     if (g_lbl_status) pk_call1(g_panel, "addSubview:", g_lbl_status);
 
-    double rowH = 40.0, gap = 10.0;
-    double row2Y = ph - 16.0 - rowH;
-    double row1Y = row2Y - 8.0 - rowH;
-    double noteY = row1Y - 24.0;
+    double rowH = 38.0, gap = 10.0;
+    double row2Y = ph - 14.0 - rowH;
+    double row1Y = row2Y - 8.0 - rowH;   /* 第二行按钮 */
+    double firstY = row1Y - 8.0 - rowH;  /* 第一行按钮 */
+    double noteY = firstY - 22.0;
     double tvY = 66.0;
     double tvH = noteY - 6.0 - tvY;
     PKRect tvr = { pad, tvY, innerW, tvH };
@@ -1055,14 +1068,19 @@ static void pk_bootstrap_main(void) {
     }
 
     PKRect nr = { pad, noteY, innerW, 16.0 };
-    pk_id note = pk_make_label(nr, "总延迟＝三端口延迟之和；用时＝扫描+解析+测速耗时", 10.0, pk_color_wa(0.5, 1.0), 0);
+    pk_id note = pk_make_label(nr, "总延迟=三端口之和; 可分开执行: 扫内存 / DNS / 一键全流程", 9.5, pk_color_wa(0.5, 1.0), 0);
     if (note) pk_call1(g_panel, "addSubview:", note);
 
     double bw = (innerW - gap) / 2.0;
-    pk_id bRun = pk_make_button((PKRect){ pad, row1Y, bw, rowH }, "重新测速", blue, white, "pkActRun:");
-    pk_id bGist = pk_make_button((PKRect){ pad + bw + gap, row1Y, bw, rowH }, "写入 Gist", light, black, "pkActGist:");
+    double r1 = firstY, r2 = row1Y;
+    pk_id bScan = pk_make_button((PKRect){ pad, r1, bw, rowH }, "扫描内存找 IP", blue, white, "pkActScan:");
+    pk_id bDns = pk_make_button((PKRect){ pad + bw + gap, r1, bw, rowH }, "DNS 解析域名", blue, white, "pkActDns:");
+    pk_id bRun = pk_make_button((PKRect){ pad, r2, bw, rowH }, "一键全流程", blue, white, "pkActRun:");
+    pk_id bGist = pk_make_button((PKRect){ pad + bw + gap, r2, bw, rowH }, "写入 Gist", light, black, "pkActGist:");
     pk_id bCopy = pk_make_button((PKRect){ pad, row2Y, bw, rowH }, "复制最优 IP", light, black, "pkActCopy:");
     pk_id bClose = pk_make_button((PKRect){ pad + bw + gap, row2Y, bw, rowH }, "关闭", light, black, "pkActClose:");
+    if (bScan) pk_call1(g_panel, "addSubview:", bScan);
+    if (bDns) pk_call1(g_panel, "addSubview:", bDns);
     if (bRun) pk_call1(g_panel, "addSubview:", bRun);
     if (bGist) pk_call1(g_panel, "addSubview:", bGist);
     if (bCopy) pk_call1(g_panel, "addSubview:", bCopy);
@@ -1099,15 +1117,29 @@ static void pk_act_refresh(void *self, void *cmd, void *arg) { (void)self; (void
 static void pk_act_bootstrap(void *self, void *cmd, void *arg) { (void)self; (void)cmd; (void)arg; pk_bootstrap_main(); }
 
 static void *pk_run_thread(void *arg);
-static int pk_start_run(int delay_s);
+static int pk_start_run(int delay_s, int mode, int manual);   /* mode: 0 full, 1 mem-scan only, 2 dns only */
 
 static void pk_act_run(void *self, void *cmd, void *sender) {
     (void)self; (void)cmd; (void)sender;
-    if (g_running) { snprintf(g_status, sizeof(g_status), "正在测速，请稍候…"); pk_refresh_main_direct(); return; }
+    if (g_running) { snprintf(g_status, sizeof(g_status), "正在运行，请稍候…"); pk_refresh_main_direct(); return; }
     g_detail[0] = 0;
-    snprintf(g_status, sizeof(g_status), "正在扫描并测速…");
+    snprintf(g_status, sizeof(g_status), "正在扫描内存并测速…");
     pk_refresh_main_direct();
-    if (!pk_start_run(0)) { snprintf(g_status, sizeof(g_status), "启动失败"); pk_refresh_main_direct(); }
+    if (!pk_start_run(0, 0, 1)) { snprintf(g_status, sizeof(g_status), "启动失败"); pk_refresh_main_direct(); }
+}
+static void pk_act_scan(void *self, void *cmd, void *sender) {
+    (void)self; (void)cmd; (void)sender;
+    if (g_running) { snprintf(g_status, sizeof(g_status), "正在运行，请稍候…"); pk_refresh_main_direct(); return; }
+    snprintf(g_status, sizeof(g_status), "正在扫描内存找 IP…");
+    pk_refresh_main_direct();
+    if (!pk_start_run(0, 1, 1)) { snprintf(g_status, sizeof(g_status), "启动失败"); pk_refresh_main_direct(); }
+}
+static void pk_act_dns(void *self, void *cmd, void *sender) {
+    (void)self; (void)cmd; (void)sender;
+    if (g_running) { snprintf(g_status, sizeof(g_status), "正在运行，请稍候…"); pk_refresh_main_direct(); return; }
+    snprintf(g_status, sizeof(g_status), "正在做 DNS 解析…");
+    pk_refresh_main_direct();
+    if (!pk_start_run(0, 2, 1)) { snprintf(g_status, sizeof(g_status), "启动失败"); pk_refresh_main_direct(); }
 }
 
 static void *pk_gist_thread(void *arg) {
@@ -1140,6 +1172,8 @@ static void pk_register_actions(void) {
     class_addMethod(cls, sel_registerName("pkActClose:"), (void *)pk_act_close, "v@:@");
     class_addMethod(cls, sel_registerName("pkActCopy:"), (void *)pk_act_copy, "v@:@");
     class_addMethod(cls, sel_registerName("pkActRun:"), (void *)pk_act_run, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActScan:"), (void *)pk_act_scan, "v@:@");
+    class_addMethod(cls, sel_registerName("pkActDns:"), (void *)pk_act_dns, "v@:@");
     class_addMethod(cls, sel_registerName("pkActGist:"), (void *)pk_act_gist, "v@:@");
     class_addMethod(cls, sel_registerName("pkActRefresh:"), (void *)pk_act_refresh, "v@:@");
     class_addMethod(cls, sel_registerName("pkActBootstrap:"), (void *)pk_act_bootstrap, "v@:@");
@@ -1163,29 +1197,85 @@ static void pk_read_config(void) {
     v = pk_json_int(buf, "interval_min", g_interval_min); if (v >= 0 && v < 100000) g_interval_min = v;
     g_auto = pk_json_bool(buf, "auto", g_auto);
     g_dodoh = pk_json_bool(buf, "doh", g_dodoh);
+    g_do_scan = pk_json_bool(buf, "mem_scan", g_do_scan);
+    g_do_dns = pk_json_bool(buf, "dns_lookup", g_do_dns);
     pk_parse_ports(buf);
 }
 
 // ---- the actual scan + measure run (background thread) ----
-static int pk_start_run(int delay_s) {
+#define PK_MODE_FULL 0
+#define PK_MODE_MEM  1
+#define PK_MODE_DNS  2
+
+static int pk_start_run(int delay_s, int mode, int manual) {
     if (g_running) return 0;
     g_running = 1;
+    long arg = (long)delay_s | ((long)mode << 8) | ((long)manual << 16);
+    if (manual) {
+        /* a manual run also cancels the auto interval */
+        g_progress = 0;
+    }
     unsigned long tid = 0;
-    if (pthread_create(&tid, 0, pk_run_thread, (void *)(long)delay_s) != 0) { g_running = 0; return 0; }
+    if (pthread_create(&tid, 0, pk_run_thread, (void *)arg) != 0) { g_running = 0; return 0; }
     pthread_detach(tid);
     return 1;
 }
 
+static void pk_save_known(void) {
+    char path[900];
+    snprintf(path, sizeof(path), "%s/Documents/nextin-pick-known.txt", g_home);
+    static char kb[9000];
+    int o = 0; kb[0] = 0;
+    for (int i = 0; i < g_ndom && o < (int)sizeof(kb) - 200; i++)
+        o += snprintf(kb + o, sizeof(kb) - (size_t)o, "dom %d %s\n", g_domhits[i], g_doms[i]);
+    for (int i = 0; i < g_ndoh && o < (int)sizeof(kb) - 340; i++)
+        o += snprintf(kb + o, sizeof(kb) - (size_t)o, "doh %s\n", g_doh[i]);
+    if (o > 0) pk_write_file("nextin-pick-known.txt", kb, o);
+}
+
+static void pk_load_known(void) {
+    char path[900];
+    snprintf(path, sizeof(path), "%s/Documents/nextin-pick-known.txt", g_home);
+    static char kb[9000];
+    if (pk_read_file(path, kb, sizeof(kb)) <= 0) return;
+    const char *p = kb;
+    while (*p && (g_ndom < PK_MAX_DOM || g_ndoh < PK_MAX_DOH)) {
+        const char *e = p;
+        while (*e && *e != '\n') e++;
+        int len = (int)(e - p);
+        if (len > 8 && !memcmp(p, "dom ", 4)) {
+            int hits = 0; const char *q = p + 4;
+            while (*q >= '0' && *q <= '9') { hits = hits * 10 + (*q - '0'); q++; }
+            while (*q == ' ') q++;
+            int dl = (int)(e - q);
+            if (dl > 7 && dl < 120 && g_ndom < PK_MAX_DOM) {
+                char tmp[128]; memcpy(tmp, q, (size_t)dl); tmp[dl] = 0;
+                pk_add_domain(tmp);
+                for (int di = 0; di < g_ndom; di++) if (!strcmp(g_doms[di], tmp)) { g_domhits[di] = hits; break; }
+            }
+        } else if (len > 8 && !memcmp(p, "doh ", 4) && g_ndoh < PK_MAX_DOH) {
+            char tmp[320];
+            int dl = (int)(e - (p + 4)); if (dl > 300) dl = 300;
+            memcpy(tmp, p + 4, (size_t)dl); tmp[dl] = 0;
+            pk_add_doh(tmp);
+        }
+        p = (*e == '\n') ? e + 1 : e;
+    }
+}
+
 static void *pk_run_thread(void *arg) {
-    int delay = (int)(long)arg;
+    long a = (long)arg;
+    int delay = (int)(a & 0xff);
+    int mode = (int)((a >> 8) & 0xff);
+    int manual = (int)((a >> 16) & 0xff);
     if (delay > 0) sleep((unsigned int)delay);
     pk_read_config();
-    char lb[700];
+    char lb[900];
     int force = 0;
     char once[900];
     snprintf(once, sizeof(once), "%s/Documents/nextin-pick.once", g_home);
     if (access(once, 0) == 0) { force = 1; unlink(once); }
-    if (!force && !g_auto) { g_running = 0; pk_request_refresh(); return 0; }
+    if (!manual && !force && !g_auto) { g_running = 0; pk_request_refresh(); return 0; }
 
     static char res[4000];
     long prev_ts = 0; char prev_ip[24]; prev_ip[0] = 0;
@@ -1196,109 +1286,155 @@ static void *pk_run_thread(void *arg) {
         pk_json_str(res, "best_ip", prev_ip, sizeof(prev_ip));
     }
     long now = time(0);
-    if (!force && g_interval_min > 0 && prev_ts > 0 && now >= prev_ts && now - prev_ts < (long)g_interval_min * 60) {
+    if (!manual && !force && g_interval_min > 0 && prev_ts > 0 && now >= prev_ts && now - prev_ts < (long)g_interval_min * 60) {
         snprintf(lb, sizeof(lb), "skip: last run %ld s ago", now - prev_ts);
         pk_log(lb);
         g_running = 0;
         return 0;
     }
 
-    snprintf(g_status, sizeof(g_status), "正在扫描并测速…");
+    const char *mode_name = mode == PK_MODE_MEM ? "mem" : (mode == PK_MODE_DNS ? "dns" : "full");
+    snprintf(g_status, sizeof(g_status), "%s", mode == PK_MODE_MEM ? "正在扫描内存找 IP…" : (mode == PK_MODE_DNS ? "正在做 DNS 解析…" : "正在扫描内存并测速…"));
     pk_request_refresh();
     long t0 = time(0);
-    snprintf(lb, sizeof(lb), "start scan force=%d interval_min=%d", force, g_interval_min);
+    snprintf(lb, sizeof(lb), "start mode=%s manual=%d force=%d interval_min=%d", mode_name, manual, force, g_interval_min);
     pk_log(lb);
 
     size_t scanned = 0;
     int real_count = 0;
-    for (int attempt = 0; attempt < 3; attempt++) {
+    int do_scan = (mode == PK_MODE_FULL || mode == PK_MODE_MEM) && g_do_scan;
+    int do_dns = (mode == PK_MODE_FULL || mode == PK_MODE_DNS) && g_do_dns;
+
+    if (mode == PK_MODE_DNS) {
+        /* DNS only: reuse the domains/DoH remembered by the last memory scan */
         g_ncand = 0; g_ndom = 0; g_ndoh = 0;
         memset(g_domhits, 0, sizeof(g_domhits));
-        if (prev_ip[0]) { int idx = pk_add_cand(prev_ip); if (idx >= 0) g_cands[idx].from_mem = -1; }
-        size_t s = pk_scan_memory();
-        if (s > scanned) scanned = s;
-        real_count = 0;
-        for (int i = 0; i < g_ncand; i++) if (g_cands[i].hits > 0 && g_cands[i].from_mem > 0) real_count++;
-        snprintf(lb, sizeof(lb), "scanned %lu MB attempt=%d cand=%d real=%d dom=%d doh=%d", (unsigned long)(s >> 20), attempt + 1, g_ncand, real_count, g_ndom, g_ndoh);
+        pk_load_known();
+        snprintf(lb, sizeof(lb), "dns-only loaded known dom=%d doh=%d", g_ndom, g_ndoh);
         pk_log(lb);
-        if (real_count > 0) break;
-        if (attempt < 2) sleep(2);
-    }
-
-    {
-        int done[PK_MAX_DOM]; memset(done, 0, sizeof(done));
-        for (int n = 0; n < 3; n++) {
-            int bi = -1;
-            for (int i = 0; i < g_ndom; i++) if (!done[i] && (bi < 0 || g_domhits[i] > g_domhits[bi])) bi = i;
-            if (bi < 0) break;
-            done[bi] = 1;
-            snprintf(lb, sizeof(lb), "resolve domain %s hits=%d", g_doms[bi], g_domhits[bi]); pk_log(lb);
-            pk_public_dns(g_doms[bi], 0);
+    } else if (do_scan) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            g_ncand = 0; g_ndom = 0; g_ndoh = 0;
+            memset(g_domhits, 0, sizeof(g_domhits));
+            if (prev_ip[0]) { int idx = pk_add_cand(prev_ip); if (idx >= 0) g_cands[idx].from_mem = -1; }
+            size_t s = pk_scan_memory();
+            if (s > scanned) scanned = s;
+            real_count = 0;
+            for (int i = 0; i < g_ncand; i++) if (g_cands[i].hits > 0 && g_cands[i].from_mem > 0) real_count++;
+            snprintf(lb, sizeof(lb), "scanned %lu MB attempt=%d cand=%d real=%d dom=%d doh=%d", (unsigned long)(s >> 20), attempt + 1, g_ncand, real_count, g_ndom, g_ndoh);
+            pk_log(lb);
+            if (real_count > 0) break;
+            if (attempt < 2) sleep(2);
         }
-        int bd = 0; for (int i = 1; i < g_ndom; i++) if (g_domhits[i] > g_domhits[bd]) bd = i;
-        if (g_ndom > 0 && bd != 0) { char t[128]; snprintf(t, sizeof(t), "%s", g_doms[0]); snprintf(g_doms[0], sizeof(g_doms[0]), "%s", g_doms[bd]); snprintf(g_doms[bd], sizeof(g_doms[0]), "%s", t); }
+        if (g_ndom > 0 || g_ndoh > 0) pk_save_known();
+        if (mode == PK_MODE_MEM) {
+            /* drop the cached-only candidate: mem-scan mode reports strictly what was found now */
+            int w = 0;
+            for (int i = 0; i < g_ncand; i++) {
+                if (g_cands[i].from_mem > 0) { if (w != i) g_cands[w] = g_cands[i]; w++; }
+            }
+            g_ncand = w;
+        }
     }
-    snprintf(lb, sizeof(lb), "after public dns cand=%d", g_ncand);
-    pk_log(lb);
 
-    if (g_dodoh && g_ndoh > 0 && g_ndom > 0) {
-        static uint8_t q[512];
-        int ql = pk_dns_build(g_doms[0], 1, q);
-        if (ql > 0) {
-            static char dr[4096]; int dl = 0;
-            int st = pk_http_len("POST", g_doh[0], (const char *)q, (unsigned long)ql, 0, "application/dns-message", dr, sizeof(dr), &dl);
-            if (st == 200 && dl > 12) {
-                char ips[8][24]; char cn[128];
-                int got = pk_dns_parse((const uint8_t *)dr, dl, ips, 8, cn, sizeof(cn));
-                for (int i = 0; i < got; i++) pk_add_dns_ip(ips[i], 0);
-                snprintf(lb, sizeof(lb), "private doh status=%d got=%d", st, got);
-                pk_log(lb);
-                if (got == 0 && cn[0]) pk_public_dns(cn, 0);
-            } else {
-                snprintf(lb, sizeof(lb), "private doh failed status=%d", st);
-                pk_log(lb);
+    if (do_dns) {
+        {
+            int done[PK_MAX_DOM]; memset(done, 0, sizeof(done));
+            for (int n = 0; n < 3; n++) {
+                int bi = -1;
+                for (int i = 0; i < g_ndom; i++) if (!done[i] && (bi < 0 || g_domhits[i] > g_domhits[bi])) bi = i;
+                if (bi < 0) break;
+                done[bi] = 1;
+                snprintf(lb, sizeof(lb), "resolve domain %s hits=%d", g_doms[bi], g_domhits[bi]); pk_log(lb);
+                snprintf(g_status, sizeof(g_status), "正在解析域名 %s（公共 DNS）…", g_doms[bi]);
+                pk_request_refresh();
+                pk_public_dns(g_doms[bi], 0);
+            }
+            int bd = 0; for (int i = 1; i < g_ndom; i++) if (g_domhits[i] > g_domhits[bd]) bd = i;
+            if (g_ndom > 0 && bd != 0) { char t[128]; snprintf(t, sizeof(t), "%s", g_doms[0]); snprintf(g_doms[0], sizeof(g_doms[0]), "%s", g_doms[bd]); snprintf(g_doms[bd], sizeof(g_doms[0]), "%s", t); }
+        }
+        snprintf(lb, sizeof(lb), "after public dns cand=%d", g_ncand);
+        pk_log(lb);
+
+        if (g_dodoh && g_ndoh > 0 && g_ndom > 0) {
+            snprintf(g_status, sizeof(g_status), "正在尝试供应商私有 DoH…");
+            pk_request_refresh();
+            static uint8_t q[512];
+            int ql = pk_dns_build(g_doms[0], 1, q);
+            if (ql > 0) {
+                static char dr[4096]; int dl = 0;
+                int st = pk_http_len("POST", g_doh[0], (const char *)q, (unsigned long)ql, 0, "application/dns-message", dr, sizeof(dr), &dl);
+                if (st == 200 && dl > 12) {
+                    char ips[8][24]; char cn[128];
+                    int got = pk_dns_parse((const uint8_t *)dr, dl, ips, 8, cn, sizeof(cn));
+                    for (int i = 0; i < got; i++) pk_add_dns_ip(ips[i], 0);
+                    snprintf(lb, sizeof(lb), "private doh status=%d got=%d", st, got);
+                    pk_log(lb);
+                    if (got == 0 && cn[0]) pk_public_dns(cn, 0);
+                } else {
+                    snprintf(lb, sizeof(lb), "private doh failed status=%d", st);
+                    pk_log(lb);
+                }
             }
         }
     }
 
-    pk_test_candidates();
+    if (g_ncand == 0 && mode == PK_MODE_DNS) {
+        long dur0 = time(0) - t0;
+        g_detail[0] = 0;
+        snprintf(g_detail, sizeof(g_detail), "DNS 解析没有得到可用 IP。\n用时 %ld 秒；已知域名 %d 个，DoH %d 个。\n\n请先点「扫描内存找 IP」，它会把 Nextin 内存里的入口域名记下来；\n之后单独点「DNS 解析域名」就能直接解析。", dur0, g_ndom, g_ndoh);
+        g_best_ip[0] = 0;
+        snprintf(g_status, sizeof(g_status), "DNS 解析无结果（%ld 秒）", dur0);
+        pk_write_file("nextin-pick-detail.txt", g_detail, (int)strlen(g_detail));
+        snprintf(lb, sizeof(lb), "done mode=dns dur=%lds cand=0 dom=%d doh=%d", dur0, g_ndom, g_ndoh);
+        pk_log(lb);
+        g_running = 0;
+        pk_request_refresh();
+        return 0;
+    }
+
+    if (mode != PK_MODE_DNS || g_ncand > 0) pk_test_candidates();
     int best = -1;
     for (int i = 0; i < g_ncand; i++) if (g_cands[i].valid && (best < 0 || g_cands[i].score < g_cands[best].score)) best = i;
     long dur = time(0) - t0;
+    const char *what = mode == PK_MODE_MEM ? "内存扫描+测速" : (mode == PK_MODE_DNS ? "DNS 解析+测速" : "内存扫描+DNS+测速");
 
-    // build detail text for the panel
     int mo = 0;
     g_detail[0] = 0;
     if (best < 0) {
-        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "没有可用入口：%d 个候选全部失败。\n扫描 %lu MB，用时 %ld 秒。\n请检查网络后点「重新测速」。", g_ncand, (unsigned long)(scanned >> 20), dur);
+        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "没有可用入口：%d 个候选全部失败。\n方式：%s，用时 %ld 秒，扫描 %lu MB。\n", g_ncand, what, dur, (unsigned long)(scanned >> 20));
+        if (mode == PK_MODE_MEM) mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n本次内存扫描命中真实 IP %d 个。\n", real_count);
         g_best_ip[0] = 0;
-        snprintf(g_status, sizeof(g_status), "未找到可用入口（%ld 秒）", dur);
+        snprintf(g_status, sizeof(g_status), "未找到可用入口（%s · %ld 秒）", what, dur);
     } else {
         PkCand *b = &g_cands[best];
-        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "最优入口：%s\n总延迟：%d ms（三个端口之和，越小越快）\n用时：%ld 秒（本轮扫描+解析+测速）\n\n", b->ip, b->score, dur);
+        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "最优入口：%s\n方式：%s\n总延迟：%d ms（三个端口之和，越小越快）\n用时：%ld 秒\n\n", b->ip, what, b->score, dur);
         for (int p = 0; p < g_nports && mo < (int)sizeof(g_detail) - 80; p++)
             mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "端口 %d：%d ms\n", g_ports[p], b->lat[p]);
         int cached_only = (b->hits == 0 && b->from_mem < 0);
-        mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n候选 %d 个（真实命中 %d 个，扫描 %lu MB）\n", g_ncand, real_count, (unsigned long)(scanned >> 20));
+        if (mode == PK_MODE_DNS)
+            mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n候选 %d 个（%d 个域名，%d 个 DoH）\n", g_ncand, g_ndom, g_ndoh);
+        else
+            mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n候选 %d 个（真实命中 %d 个，扫描 %lu MB，发现域名 %d，DoH %d）\n", g_ncand, real_count, (unsigned long)(scanned >> 20), g_ndom, g_ndoh);
         if (cached_only) mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "注：本次未扫到新的 IP:端口，这是上次缓存的 IP 结果。\n");
         mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n全部可用候选（总延迟从低到高）：\n");
         int order[PK_MAX_CAND]; int nvalid = 0;
         for (int i = 0; i < g_ncand; i++) if (g_cands[i].valid) order[nvalid++] = i;
-        for (int a = 0; a < nvalid; a++) for (int c2 = a + 1; c2 < nvalid; c2++) if (g_cands[order[c2]].score < g_cands[order[a]].score) { int t = order[a]; order[a] = order[c2]; order[c2] = t; }
-        for (int a = 0; a < nvalid && mo < (int)sizeof(g_detail) - 160; a++) {
-            PkCand *c = &g_cands[order[a]];
+        for (int s1 = 0; s1 < nvalid; s1++) for (int s2 = s1 + 1; s2 < nvalid; s2++) if (g_cands[order[s2]].score < g_cands[order[s1]].score) { int tt = order[s1]; order[s1] = order[s2]; order[s2] = tt; }
+        for (int s1 = 0; s1 < nvalid && mo < (int)sizeof(g_detail) - 160; s1++) {
+            PkCand *c = &g_cands[order[s1]];
             mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "%s%s  总 %d ms", (c->hits == 0 && c->from_mem < 0) ? "[缓存] " : "", c->ip, c->score);
             for (int p = 0; p < g_nports; p++) mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, " / %d", c->lat[p]);
             mo += snprintf(g_detail + mo, sizeof(g_detail) - (size_t)mo, "\n");
         }
         snprintf(g_best_ip, sizeof(g_best_ip), "%s", b->ip);
         if (cached_only) snprintf(g_status, sizeof(g_status), "仅复用上次缓存 IP（未扫到新候选 · %ld 秒）", dur);
-        else snprintf(g_status, sizeof(g_status), "测速完成（%d 个真实候选 · %ld 秒）", real_count, dur);
+        else snprintf(g_status, sizeof(g_status), "%s完成（%d 个候选 · %ld 秒）", what, g_ncand, dur);
     }
     g_last_dur = dur;
 
     int o = 0; g_result[0] = 0;
-    o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "{\"version\":2,\"ts\":%ld,\"dur_s\":%ld,\"scanned_mb\":%lu,\"real_candidates\":%d,\"best_ip\":\"%s\",\"best_score\":%d,\"ports\":[", now, dur, (unsigned long)(scanned >> 20), real_count, best >= 0 ? g_cands[best].ip : "", best >= 0 ? g_cands[best].score : -1);
+    o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "{\"version\":3,\"mode\":\"%s\",\"ts\":%ld,\"dur_s\":%ld,\"scanned_mb\":%lu,\"real_candidates\":%d,\"domains\":%d,\"doh\":%d,\"best_ip\":\"%s\",\"best_score\":%d,\"ports\":[", mode_name, now, dur, (unsigned long)(scanned >> 20), real_count, g_ndom, g_ndoh, best >= 0 ? g_cands[best].ip : "", best >= 0 ? g_cands[best].score : -1);
     for (int p = 0; p < g_nports; p++) o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "%s%d", p ? "," : "", g_ports[p]);
     o += snprintf(g_result + o, sizeof(g_result) - (size_t)o, "],\"candidates\":[");
     for (int i = 0; i < g_ncand && o < (int)sizeof(g_result) - 500; i++) {
@@ -1314,7 +1450,7 @@ static void *pk_run_thread(void *arg) {
         int mfd = open(once, PK_O_WRONLY | PK_O_CREAT | PK_O_TRUNC, 0600);
         if (mfd >= 0) { write(mfd, "retry", 5); close(mfd); }
     }
-    snprintf(lb, sizeof(lb), "done best=%s score=%d dur=%lds cand=%d real=%d", best >= 0 ? g_cands[best].ip : "none", best >= 0 ? g_cands[best].score : -1, dur, g_ncand, real_count);
+    snprintf(lb, sizeof(lb), "done mode=%s best=%s score=%d dur=%lds cand=%d real=%d dom=%d doh=%d", mode_name, best >= 0 ? g_cands[best].ip : "none", best >= 0 ? g_cands[best].score : -1, dur, g_ncand, real_count, g_ndom, g_ndoh);
     pk_log(lb);
     g_running = 0;
     pk_request_refresh();
@@ -1343,7 +1479,7 @@ static void *pk_init_thread(void *arg) {
     sleep(4);
     char once[900];
     snprintf(once, sizeof(once), "%s/Documents/nextin-pick.once", g_home);
-    if (g_auto || access(once, 0) == 0) pk_start_run(0);
+    if (g_auto || access(once, 0) == 0) pk_start_run(0, 0, 0);
     return 0;
 }
 
@@ -1355,6 +1491,12 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
+
+
+
+
+
 
 
 
