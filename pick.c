@@ -155,6 +155,8 @@ static int  g_nports = 3;
 static int  g_timeout_ms = 1500;
 static int  g_samples = 3;
 static int  g_interval_min = 30;
+static int  g_gist_busy = 0;
+static long g_last_dur = 0;
 static int  g_do_scan = 1;   /* 本轮是否扫内存 */
 static int  g_do_dns = 1;    /* 本轮是否做 DNS 解析 */
 static int  g_test_all_ports = 1;
@@ -826,21 +828,20 @@ static int pk_gist_update(const char *newip) {
 }
 
 // ============================================================
-//  Interactive UI: floating button + panel (pure ObjC runtime calls)
+//  Interactive UI v8: two separate windows (floating button window + panel window)
+//  Pure ObjC runtime calls. Avoid resizing the button window (that broke taps on iOS).
 // ============================================================
 
 typedef struct { double x, y, w, h; } PKRect;
 typedef void (*PKImp)(void);
 
-static long g_last_dur = 0;
-static int g_gist_busy = 0;
-
-static pk_id g_win = 0, g_root = 0, g_root_view = 0;
-static pk_id g_fab = 0, g_panel = 0, g_dim = 0;
-static pk_id g_lbl_status = 0, g_tv = 0;
+static pk_id g_fab_win = 0, g_fab_root = 0, g_fab_view = 0, g_fab = 0;
+static pk_id g_pan_win = 0, g_pan_root = 0, g_pan_view = 0, g_dim = 0;
+static pk_id g_panel = 0, g_lbl_status = 0, g_tv = 0;
 static double g_fab_x = 0, g_fab_y = 0;
-static const double kFabSize = 56.0;
+static const double kFabSize = 58.0;
 static double g_panel_w = 0, g_panel_h = 0;
+static int g_panel_visible = 0;
 
 static pk_id pk_cls(const char *name) { return (pk_id)objc_getClass(name); }
 
@@ -879,6 +880,11 @@ static void pk_set_title(pk_id btn, const char *title, unsigned long state) {
 }
 static void pk_set_title_color(pk_id btn, pk_id color, unsigned long state) {
     ((void(*)(pk_id, pk_sel, pk_id, unsigned long))(objc_msgSend))(btn, sel_registerName("setTitleColor:forState:"), color, state);
+}
+static pk_id pk_make_label(PKRect r, const char *text, double font, pk_id color, BOOL bold);
+static void pk_add_target(pk_id btn, const char *action) {
+    pk_id app = pk_cls("UIApplication");
+    ((void(*)(pk_id, pk_sel, pk_id, pk_sel, unsigned long))(objc_msgSend))(btn, sel_registerName("addTarget:action:forControlEvents:"), app, sel_registerName(action), 64);
 }
 
 static PKRect pk_screen_rect(void) {
@@ -920,16 +926,14 @@ static void pk_perform_main(const char *selname) {
 }
 static void pk_request_refresh(void) { pk_perform_main("pkActRefresh:"); }
 
-// ---- main-thread UI work ----
 static void pk_refresh_main_direct(void) {
     if (!g_lbl_status || !g_tv) return;
     pk_call1(g_lbl_status, "setText:", pk_nsstr(g_status));
-    const char *body = g_detail[0] ? g_detail : "还没有测速结果。\n点「重新测速」开始扫描当前入口。";
+    const char *body = g_detail[0] ? g_detail : "还没有测速结果。\n点「扫描内存找 IP」「DNS 解析域名」或「一键全流程」开始。";
     pk_call1(g_tv, "setText:", pk_nsstr(body));
 }
 
 static pk_id pk_make_button(PKRect r, const char *title, pk_id bg, pk_id fg, const char *action) {
-    pk_id app = pk_get_app();
     pk_id b = ((pk_id(*)(pk_id, pk_sel, long))(objc_msgSend))(pk_cls("UIButton"), sel_registerName("buttonWithType:"), 1);
     if (!b) return 0;
     pk_call_rect(b, "setFrame:", r);
@@ -940,51 +944,18 @@ static pk_id pk_make_button(PKRect r, const char *title, pk_id bg, pk_id fg, con
     if (layer) { pk_call1d(layer, "setCornerRadius:", 10.0); pk_call1b(layer, "setMasksToBounds:", 1); }
     pk_id lbl = pk_send0(b, "titleLabel");
     if (lbl) pk_call1(lbl, "setFont:", pk_send1d(pk_cls("UIFont"), "boldSystemFontOfSize:", 15.0));
-    if (app) {
-        ((void(*)(pk_id, pk_sel, pk_id, pk_sel, unsigned long))(objc_msgSend))(b, sel_registerName("addTarget:action:forControlEvents:"), app, sel_registerName(action), 64);
-    }
+    pk_add_target(b, action);
     return b;
 }
 
-static void pk_show_panel(void) {
-    if (!g_win || !g_panel || !g_root_view) return;
-    PKRect scr = pk_screen_rect();
-    pk_call_rect(g_win, "setFrame:", scr);
-    pk_call_rect(g_root_view, "setFrame:", scr);
-    pk_call_rect(g_dim, "setFrame:", scr);
-    PKRect pr = { (scr.w - g_panel_w) / 2.0, (scr.h - g_panel_h) / 2.0, g_panel_w, g_panel_h };
-    pk_call_rect(g_panel, "setFrame:", pr);
-    pk_call1b(g_fab, "setHidden:", 1);
-    pk_call1b(g_dim, "setHidden:", 0);
-    pk_call1b(g_panel, "setHidden:", 0);
-    pk_refresh_main_direct();
-}
-
-static void pk_hide_panel(void) {
-    if (!g_win || !g_panel || !g_root_view) return;
-    pk_call1b(g_panel, "setHidden:", 1);
-    pk_call1b(g_dim, "setHidden:", 1);
-    PKRect small = { 0, 0, kFabSize, kFabSize };
-    pk_call_rect(g_root_view, "setFrame:", small);
-    PKRect wr = { g_fab_x, g_fab_y, kFabSize, kFabSize };
-    pk_call_rect(g_win, "setFrame:", wr);
-    pk_call1b(g_fab, "setHidden:", 0);
-}
-
-static pk_id pk_make_label(PKRect r, const char *text, double font, pk_id color, BOOL bold) {
-    pk_id l = pk_alloc_init_rect("UILabel", r);
-    if (!l) return 0;
-    pk_call1(l, "setText:", pk_nsstr(text));
-    pk_call1(l, "setFont:", pk_send1d(pk_cls("UIFont"), bold ? "boldSystemFontOfSize:" : "systemFontOfSize:", font));
-    pk_call1(l, "setTextColor:", color);
-    pk_call1(l, "setBackgroundColor:", pk_send0(pk_cls("UIColor"), "clearColor"));
-    return l;
-}
+static void pk_log_ui(const char *s) { pk_log(s); }
 
 static void pk_bootstrap_main(void) {
-    if (g_win) { pk_refresh_main_direct(); return; }
+    if (g_fab_win && g_pan_win) { pk_refresh_main_direct(); return; }
     PKRect scr = pk_screen_rect();
     if (scr.w < 200.0 || scr.h < 300.0) return;
+    pk_id scene = pk_active_scene();
+    if (!scene) return;
     pk_id clear = pk_send0(pk_cls("UIColor"), "clearColor");
     pk_id white = pk_send0(pk_cls("UIColor"), "whiteColor");
     pk_id black = pk_send0(pk_cls("UIColor"), "blackColor");
@@ -998,108 +969,140 @@ static void pk_bootstrap_main(void) {
     if (g_fab_y < 80.0) g_fab_y = 80.0;
     if (g_fab_y + kFabSize > scr.h - 40.0) g_fab_y = scr.h - 40.0 - kFabSize;
 
-    pk_id scene = pk_active_scene();
-    if (!scene) return; // try again on next tick
-    if (!g_root) {
-        g_root = pk_send0(pk_send0(pk_cls("UIViewController"), "alloc"), "init");
-        if (!g_root) return;
-        g_root_view = pk_send0(g_root, "view");
-        if (!g_root_view) return;
-    }
-    pk_call1(g_root_view, "setBackgroundColor:", clear);
+    // ---------- Window 1: floating button (never resized) ----------
+    if (!g_fab_win) {
+        PKRect fr = { g_fab_x, g_fab_y, kFabSize, kFabSize };
+        g_fab_root = pk_send0(pk_send0(pk_cls("UIViewController"), "alloc"), "init");
+        g_fab_view = g_fab_root ? pk_send0(g_fab_root, "view") : 0;
+        if (!g_fab_view) return;
+        pk_call1(g_fab_view, "setBackgroundColor:", clear);
+        PKRect local = { 0, 0, kFabSize, kFabSize };
+        pk_call_rect(g_fab_view, "setFrame:", local);
+        g_fab_win = pk_alloc_init_rect("UIWindow", fr);
+        if (!g_fab_win) return;
+        pk_call1(g_fab_win, "setWindowScene:", scene);
+        pk_call1(g_fab_win, "setRootViewController:", g_fab_root);
+        pk_call1d(g_fab_win, "setWindowLevel:", 2020.0);
+        pk_call1(g_fab_win, "setBackgroundColor:", clear);
+        pk_call1b(g_fab_win, "setHidden:", 0);
 
-    PKRect small = { 0, 0, kFabSize, kFabSize };
-    pk_call_rect(g_root_view, "setFrame:", small);
-
-    PKRect wr = { g_fab_x, g_fab_y, kFabSize, kFabSize };
-    g_win = pk_alloc_init_rect("UIWindow", wr);
-    if (!g_win) return;
-    pk_call1(g_win, "setWindowScene:", scene);
-    pk_call1(g_win, "setRootViewController:", g_root);
-    pk_call1d(g_win, "setWindowLevel:", 2001.0);
-    pk_call1(g_win, "setBackgroundColor:", clear);
-
-    // dim behind panel
-    g_dim = pk_alloc_init_rect("UIView", scr);
-    pk_call1(g_dim, "setBackgroundColor:", dim);
-    pk_call1b(g_dim, "setHidden:", 1);
-    pk_call1(g_root_view, "addSubview:", g_dim);
-
-    // panel sizing
-    double W = scr.w, H = scr.h;
-    double pw = W - 28.0; if (pw > 430.0) pw = 430.0;
-    double ph = H - 110.0; if (ph > 680.0) ph = 680.0; if (ph < 500.0) ph = 500.0;
-    g_panel_w = pw; g_panel_h = ph;
-    double pad = 16.0;
-    PKRect pr = { (W - pw) / 2.0, (H - ph) / 2.0, pw, ph };
-    g_panel = pk_alloc_init_rect("UIView", pr);
-    pk_call1(g_panel, "setBackgroundColor:", white);
-    pk_id layer = pk_send0(g_panel, "layer");
-    if (layer) { pk_call1d(layer, "setCornerRadius:", 18.0); pk_call1b(layer, "setMasksToBounds:", 1); }
-    pk_call1b(g_panel, "setHidden:", 1);
-
-    double innerW = pw - 2.0 * pad;
-    PKRect tr = { pad, 14.0, innerW, 24.0 };
-    pk_id title = pk_make_label(tr, "Nextin 入口优选", 18.0, black, 1);
-    if (title) pk_call1(g_panel, "addSubview:", title);
-
-    PKRect sr = { pad, 41.0, innerW, 18.0 };
-    g_lbl_status = pk_make_label(sr, g_status, 12.0, pk_color_wa(0.45, 1.0), 0);
-    if (g_lbl_status) pk_call1(g_panel, "addSubview:", g_lbl_status);
-
-    double rowH = 38.0, gap = 10.0;
-    double row2Y = ph - 14.0 - rowH;
-    double row1Y = row2Y - 8.0 - rowH;   /* 第二行按钮 */
-    double firstY = row1Y - 8.0 - rowH;  /* 第一行按钮 */
-    double noteY = firstY - 22.0;
-    double tvY = 66.0;
-    double tvH = noteY - 6.0 - tvY;
-    PKRect tvr = { pad, tvY, innerW, tvH };
-    g_tv = pk_alloc_init_rect("UITextView", tvr);
-    if (g_tv) {
-        pk_call1b(g_tv, "setEditable:", 0);
-        pk_call1b(g_tv, "setScrollEnabled:", 1);
-        pk_call1(g_tv, "setFont:", pk_send1d(pk_cls("UIFont"), "systemFontOfSize:", 13.0));
-        pk_call1(g_tv, "setTextColor:", darkgray);
-        pk_call1(g_tv, "setBackgroundColor:", pk_color_wa(0.96, 1.0));
-        pk_id tlayer = pk_send0(g_tv, "layer");
-        if (tlayer) { pk_call1d(tlayer, "setCornerRadius:", 10.0); pk_call1b(tlayer, "setMasksToBounds:", 1); }
-        pk_call1(g_panel, "addSubview:", g_tv);
+        g_fab = pk_make_button(local, "优选", blue, white, "pkActOpen:");
+        if (g_fab) {
+            pk_id lbl = pk_send0(g_fab, "titleLabel");
+            if (lbl) pk_call1(lbl, "setFont:", pk_send1d(pk_cls("UIFont"), "boldSystemFontOfSize:", 14.0));
+            pk_id flayer = pk_send0(g_fab, "layer");
+            if (flayer) { pk_call1d(flayer, "setCornerRadius:", kFabSize / 2.0); pk_call1b(flayer, "setMasksToBounds:", 1); }
+            pk_call1(g_fab_view, "addSubview:", g_fab);
+        }
+        pk_log("ui fab window ready");
     }
 
-    PKRect nr = { pad, noteY, innerW, 16.0 };
-    pk_id note = pk_make_label(nr, "总延迟=三端口之和; 可分开执行: 扫内存 / DNS / 一键全流程", 9.5, pk_color_wa(0.5, 1.0), 0);
-    if (note) pk_call1(g_panel, "addSubview:", note);
+    // ---------- Window 2: full-screen panel window (created once, only hidden/shown) ----------
+    if (!g_pan_win) {
+        double W = scr.w, H = scr.h;
+        g_pan_root = pk_send0(pk_send0(pk_cls("UIViewController"), "alloc"), "init");
+        g_pan_view = g_pan_root ? pk_send0(g_pan_root, "view") : 0;
+        if (!g_pan_view) return;
+        pk_call1(g_pan_view, "setBackgroundColor:", clear);
+        pk_call_rect(g_pan_view, "setFrame:", scr);
+        g_pan_win = pk_alloc_init_rect("UIWindow", scr);
+        if (!g_pan_win) return;
+        pk_call1(g_pan_win, "setWindowScene:", scene);
+        pk_call1(g_pan_win, "setRootViewController:", g_pan_root);
+        pk_call1d(g_pan_win, "setWindowLevel:", 2005.0);
+        pk_call1(g_pan_win, "setBackgroundColor:", clear);
 
-    double bw = (innerW - gap) / 2.0;
-    double r1 = firstY, r2 = row1Y;
-    pk_id bScan = pk_make_button((PKRect){ pad, r1, bw, rowH }, "扫描内存找 IP", blue, white, "pkActScan:");
-    pk_id bDns = pk_make_button((PKRect){ pad + bw + gap, r1, bw, rowH }, "DNS 解析域名", blue, white, "pkActDns:");
-    pk_id bRun = pk_make_button((PKRect){ pad, r2, bw, rowH }, "一键全流程", blue, white, "pkActRun:");
-    pk_id bGist = pk_make_button((PKRect){ pad + bw + gap, r2, bw, rowH }, "写入 Gist", light, black, "pkActGist:");
-    pk_id bCopy = pk_make_button((PKRect){ pad, row2Y, bw, rowH }, "复制最优 IP", light, black, "pkActCopy:");
-    pk_id bClose = pk_make_button((PKRect){ pad + bw + gap, row2Y, bw, rowH }, "关闭", light, black, "pkActClose:");
-    if (bScan) pk_call1(g_panel, "addSubview:", bScan);
-    if (bDns) pk_call1(g_panel, "addSubview:", bDns);
-    if (bRun) pk_call1(g_panel, "addSubview:", bRun);
-    if (bGist) pk_call1(g_panel, "addSubview:", bGist);
-    if (bCopy) pk_call1(g_panel, "addSubview:", bCopy);
-    if (bClose) pk_call1(g_panel, "addSubview:", bClose);
-    pk_call1(g_root_view, "addSubview:", g_panel);
+        g_dim = pk_alloc_init_rect("UIView", scr);
+        pk_call1(g_dim, "setBackgroundColor:", dim);
+        pk_call1(g_pan_view, "addSubview:", g_dim);
 
-    // floating button
-    g_fab = pk_make_button(small, "优选", blue, white, "pkActOpen:");
-    if (g_fab) {
-        pk_id lbl = pk_send0(g_fab, "titleLabel");
-        if (lbl) pk_call1(lbl, "setFont:", pk_send1d(pk_cls("UIFont"), "boldSystemFontOfSize:", 14.0));
-        pk_id flayer = pk_send0(g_fab, "layer");
-        if (flayer) { pk_call1d(flayer, "setCornerRadius:", kFabSize / 2.0); pk_call1b(flayer, "setMasksToBounds:", 1); }
-        pk_call1(g_root_view, "addSubview:", g_fab);
+        double pw = W - 28.0; if (pw > 430.0) pw = 430.0;
+        double ph = H - 110.0; if (ph > 680.0) ph = 680.0; if (ph < 500.0) ph = 500.0;
+        g_panel_w = pw; g_panel_h = ph;
+        double pad = 16.0;
+        PKRect pr = { (W - pw) / 2.0, (H - ph) / 2.0, pw, ph };
+        g_panel = pk_alloc_init_rect("UIView", pr);
+        pk_call1(g_panel, "setBackgroundColor:", white);
+        pk_id layer = pk_send0(g_panel, "layer");
+        if (layer) { pk_call1d(layer, "setCornerRadius:", 18.0); pk_call1b(layer, "setMasksToBounds:", 1); }
+        pk_call1(g_pan_view, "addSubview:", g_panel);
+
+        double innerW = pw - 2.0 * pad;
+        PKRect tr = { pad, 14.0, innerW, 24.0 };
+        pk_id title = pk_make_label(tr, "Nextin 入口优选", 18.0, black, 1);
+        if (title) pk_call1(g_panel, "addSubview:", title);
+
+        PKRect sr = { pad, 41.0, innerW, 18.0 };
+        g_lbl_status = pk_make_label(sr, g_status, 12.0, pk_color_wa(0.45, 1.0), 0);
+        if (g_lbl_status) pk_call1(g_panel, "addSubview:", g_lbl_status);
+
+        double rowH = 38.0, gap = 10.0;
+        double row3Y = ph - 14.0 - rowH;
+        double row2Y = row3Y - 8.0 - rowH;
+        double row1Y = row2Y - 8.0 - rowH;
+        double noteY = row1Y - 22.0;
+        double tvY = 66.0;
+        double tvH = noteY - 6.0 - tvY;
+        PKRect tvr = { pad, tvY, innerW, tvH };
+        g_tv = pk_alloc_init_rect("UITextView", tvr);
+        if (g_tv) {
+            pk_call1b(g_tv, "setEditable:", 0);
+            pk_call1b(g_tv, "setScrollEnabled:", 1);
+            pk_call1(g_tv, "setFont:", pk_send1d(pk_cls("UIFont"), "systemFontOfSize:", 13.0));
+            pk_call1(g_tv, "setTextColor:", darkgray);
+            pk_call1(g_tv, "setBackgroundColor:", pk_color_wa(0.96, 1.0));
+            pk_id tlayer = pk_send0(g_tv, "layer");
+            if (tlayer) { pk_call1d(tlayer, "setCornerRadius:", 10.0); pk_call1b(tlayer, "setMasksToBounds:", 1); }
+            pk_call1(g_panel, "addSubview:", g_tv);
+        }
+
+        PKRect nr = { pad, noteY, innerW, 16.0 };
+        pk_id note = pk_make_label(nr, "总延迟=三端口之和; 可分开执行: 扫内存 / DNS / 一键全流程", 9.5, pk_color_wa(0.5, 1.0), 0);
+        if (note) pk_call1(g_panel, "addSubview:", note);
+
+        double bw = (innerW - gap) / 2.0;
+        pk_id bScan = pk_make_button((PKRect){ pad, row1Y, bw, rowH }, "扫描内存找 IP", blue, white, "pkActScan:");
+        pk_id bDns = pk_make_button((PKRect){ pad + bw + gap, row1Y, bw, rowH }, "DNS 解析域名", blue, white, "pkActDns:");
+        pk_id bRun = pk_make_button((PKRect){ pad, row2Y, bw, rowH }, "一键全流程", blue, white, "pkActRun:");
+        pk_id bGist = pk_make_button((PKRect){ pad + bw + gap, row2Y, bw, rowH }, "写入 Gist", light, black, "pkActGist:");
+        pk_id bCopy = pk_make_button((PKRect){ pad, row3Y, bw, rowH }, "复制最优 IP", light, black, "pkActCopy:");
+        pk_id bClose = pk_make_button((PKRect){ pad + bw + gap, row3Y, bw, rowH }, "关闭", light, black, "pkActClose:");
+        if (bScan) pk_call1(g_panel, "addSubview:", bScan);
+        if (bDns) pk_call1(g_panel, "addSubview:", bDns);
+        if (bRun) pk_call1(g_panel, "addSubview:", bRun);
+        if (bGist) pk_call1(g_panel, "addSubview:", bGist);
+        if (bCopy) pk_call1(g_panel, "addSubview:", bCopy);
+        if (bClose) pk_call1(g_panel, "addSubview:", bClose);
+        pk_call1b(g_pan_win, "setHidden:", 1);
+        pk_log("ui panel window ready");
     }
-
-    pk_call1b(g_win, "setHidden:", 0);
     pk_refresh_main_direct();
     pk_log("ui bootstrap done");
+}
+
+static void pk_show_panel(void) {
+    if (!g_fab_win || !g_pan_win) { pk_log("show: ui not ready"); return; }
+    g_panel_visible = 1;
+    pk_call1b(g_pan_win, "setHidden:", 0);
+    pk_refresh_main_direct();
+    pk_log("panel shown");
+}
+
+static void pk_hide_panel(void) {
+    if (!g_pan_win) return;
+    g_panel_visible = 0;
+    pk_call1b(g_pan_win, "setHidden:", 1);
+    pk_log("panel hidden");
+}
+
+static pk_id pk_make_label(PKRect r, const char *text, double font, pk_id color, BOOL bold) {
+    pk_id l = pk_alloc_init_rect("UILabel", r);
+    if (!l) return 0;
+    pk_call1(l, "setText:", pk_nsstr(text));
+    pk_call1(l, "setFont:", pk_send1d(pk_cls("UIFont"), bold ? "boldSystemFontOfSize:" : "systemFontOfSize:", font));
+    pk_call1(l, "setTextColor:", color);
+    pk_call1(l, "setBackgroundColor:", pk_send0(pk_cls("UIColor"), "clearColor"));
+    return l;
 }
 
 // ---- action methods ----
@@ -1117,7 +1120,7 @@ static void pk_act_refresh(void *self, void *cmd, void *arg) { (void)self; (void
 static void pk_act_bootstrap(void *self, void *cmd, void *arg) { (void)self; (void)cmd; (void)arg; pk_bootstrap_main(); }
 
 static void *pk_run_thread(void *arg);
-static int pk_start_run(int delay_s, int mode, int manual);   /* mode: 0 full, 1 mem-scan only, 2 dns only */
+static int pk_start_run(int delay_s, int mode, int manual);
 
 static void pk_act_run(void *self, void *cmd, void *sender) {
     (void)self; (void)cmd; (void)sender;
@@ -1492,9 +1495,9 @@ static void *pk_init_thread(void *arg) {
     for (int i = 0; i < 12; i++) {
         pk_perform_main("pkActBootstrap:");
         sleep(1);
-        if (g_win) break;
+        if (g_fab_win && g_pan_win) break;
     }
-    pk_log(g_win ? "ui ready" : "ui not created");
+    pk_log((g_fab_win && g_pan_win) ? "ui ready" : "ui not created");
     sleep(4);
     char once[900];
     snprintf(once, sizeof(once), "%s/Documents/nextin-pick.once", g_home);
@@ -1510,6 +1513,10 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_init_thread, 0) == 0) pthread_detach(tid);
 }
+
+
+
+
 
 
 
