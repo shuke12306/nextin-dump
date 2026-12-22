@@ -69,6 +69,7 @@ extern long   time(long *);
 extern int    memcmp(const void *, const void *, size_t);
 extern int    strcmp(const char *, const char *);
 extern void  *memcpy(void *, const void *, size_t);
+extern void  *memmove(void *, const void *, size_t);
 extern void  *memset(void *, int, size_t);
 extern int   *__error(void);
 
@@ -848,7 +849,7 @@ static void pk_read_config(void) {
     pk_parse_ports(buf);
 }
 
-static void pk_worker(void *arg) {
+static void *pk_worker(void *arg) {
     (void)arg;
     sleep(8);
     pk_read_config();
@@ -857,7 +858,7 @@ static void pk_worker(void *arg) {
     char once[900];
     snprintf(once, sizeof(once), "%s/Documents/nextin-pick.once", g_home);
     if (access(once, 0) == 0) { force = 1; unlink(once); }
-    if (!force && !g_auto) return;
+    if (!force && !g_auto) return 0;
 
     static char res[3000];
     long prev_ts = 0; char prev_ip[24]; prev_ip[0] = 0;
@@ -871,7 +872,7 @@ static void pk_worker(void *arg) {
     if (!force && g_interval_min > 0 && prev_ts > 0 && now >= prev_ts && now - prev_ts < (long)g_interval_min * 60) {
         snprintf(lb, sizeof(lb), "skip: last run %ld s ago", now - prev_ts);
         pk_log(lb);
-        return;
+        return 0;
     }
 
     long t0 = now;
@@ -970,6 +971,7 @@ static void pk_worker(void *arg) {
     snprintf(lb, sizeof(lb), "done best=%s score=%d dur=%lds cand=%d gist=%s", best >= 0 ? g_cands[best].ip : "none", best >= 0 ? g_cands[best].score : -1, dur, g_ncand, g_gist_status);
     pk_log(lb);
     dispatch_async_f(dispatch_get_main_queue(), 0, pk_show_alert_main);
+    return 0;
 }
 
 __attribute__((constructor))
@@ -980,5 +982,6 @@ static void pk_init(void) {
     unsigned long tid = 0;
     if (pthread_create(&tid, 0, pk_worker, 0) == 0) pthread_detach(tid);
 }
+
 
 
